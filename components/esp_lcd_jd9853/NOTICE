@@ -1,0 +1,7 @@
+esp_lcd_jd9853 panel driver
+
+Copied unchanged from the Waveshare ESP32-C6-Touch-LCD-1.47 ESP-IDF demo
+(https://files.waveshare.com/wiki/ESP32-C6-Touch-LCD-1.47/ESP32-C6-Touch-LCD-1.47-Demo.zip,
+ESP-IDF/03_lvgl_example/components/esp_lcd_jd9853). The source files carry
+"SPDX-FileCopyrightText: 2022-2023 Espressif Systems (Shanghai) CO LTD" and
+"SPDX-License-Identifier: Apache-2.0". The full license text is in LICENSE.

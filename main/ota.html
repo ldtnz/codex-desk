@@ -1,0 +1,180 @@
+<title>Codex Desk · Firmware</title>
+<style>
+:root{color-scheme:dark;--accent:#c9fd68;--bg:#101619;--muted:#bac7ca}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body{margin:0;background:var(--bg);color:#f4f8f6;font:16px/1.45 system-ui,sans-serif}
+main{max-width:460px;margin:auto;padding:32px 22px 40px}
+header{display:flex;gap:10px;align-items:center;color:var(--accent);font:700 14px ui-monospace,monospace;letter-spacing:.1em}
+header:before{content:'';width:10px;height:10px;border-radius:50%;background:currentColor}
+h1{font-size:30px;letter-spacing:-.04em;line-height:1.15;margin:28px 0 6px}
+p{color:var(--muted);font-size:15px;margin:6px 0 20px}
+label{position:relative;display:flex;align-items:center;gap:12px;padding:17px 14px;background:#1a2226;border:1px dashed #64767c;border-radius:12px}
+label.selected{border-style:solid}
+label.over,label:focus-within,a:focus-visible,button:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
+svg{flex:none;color:var(--accent)}
+input{position:absolute;inset:0;width:100%;height:100%;opacity:0;cursor:pointer}
+input:disabled{cursor:default}
+strong{display:block;font-weight:600;overflow-wrap:anywhere}
+small{display:block;color:var(--muted);margin-top:3px;font-size:14px}
+button{margin:16px 0 0;width:100%;border:0;padding:13px;border-radius:12px;font:inherit;font-weight:700;color:var(--bg);background:var(--accent);cursor:pointer}
+button:disabled{cursor:default;opacity:.6}
+progress{display:block;width:100%;accent-color:var(--accent);margin-top:15px;height:12px}
+#status{margin-top:14px;color:var(--accent)}
+#status.error{color:#ffb4a1}
+aside{padding-top:16px;border-top:1px solid #354044;font-size:14px;color:var(--muted)}
+a{display:inline-block;margin-top:16px;color:var(--accent);text-underline-offset:3px}
+</style>
+</head>
+<body>
+<main>
+<header>CODEX DESK</header>
+<h1 id="title"></h1>
+<p id="installed"></p>
+<label id="drop">
+<svg aria-hidden="true" width="23" height="26" viewBox="0 0 19 21" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"><path d="M2 2H11L17 8V19H2ZM11 2V8H17M5 12H14M5 15H11"/></svg>
+<span><strong id="name" dir="auto"></strong><small id="detail"></small></span>
+<input id="file" type="file" accept=".bin" aria-describedby="detail">
+</label>
+<button type="button" id="start" disabled></button>
+<progress id="progress" max="100" value="0" aria-labelledby="start" hidden></progress>
+<p role="status" id="status"></p>
+<aside id="note"></aside>
+<a href="/" id="back" hidden></a>
+<noscript>Enable JavaScript to update the firmware.</noscript>
+</main>
+<script>
+'use strict';
+const {token,version,ap}=document.querySelector('meta[name=desk]').dataset;
+const setup=ap==='1', by=id=>document.getElementById(id);
+const input=by('file'), drop=by('drop'), start=by('start'), bar=by('progress'), statusText=by('status');
+const pick='Choose a .bin file';
+const action='Update firmware';
+const invalid='Choose a Codex Desk .bin file for ESP32-C6.';
+const newer='Choose a version newer than '+version+'.';
+const expired='Authorization expired. Reload the page and try again.';
+const busy='The display is busy. Wait 30 seconds and try again.';
+const disconnected='Connection lost. Reconnect and check the installed version before trying again.';
+const waiting='Press and release BOOT once within 30 seconds.';
+const denied='Confirmation timed out. Try again in 30 seconds and briefly press BOOT.';
+const verify='Checking signature…';
+by('title').textContent=action;
+by('installed').textContent='Installed version · '+version;
+by('note').textContent='Keep the display powered until it restarts. Your Wi-Fi settings will stay saved.';
+by('back').textContent='Back to Wi-Fi settings';
+input.setAttribute('aria-label',pick);
+let chosen=null,locked=false;
+
+function lock(active){
+  locked=active;
+  input.disabled=active;
+  start.disabled=active||!chosen;
+  by('back').hidden=!setup||active;
+}
+function message(text,error=false){
+  statusText.className=error?'error':'';
+  statusText.textContent=text;
+}
+function reset(){
+  chosen=null;
+  input.value='';
+  drop.className='';
+  by('name').textContent=pick;
+  by('detail').textContent='Or drop a signed OTA file here.';
+  start.textContent=action;
+  bar.hidden=true;
+  lock(false);
+  message(setup?'':'When prompted, briefly press BOOT on the display.');
+}
+
+// Read only the ESP image and app descriptor prefix. Signature checks run on the device.
+async function select(files){
+  if(locked||!files.length)return;
+  const file=files[0],count=files.length;
+  reset();
+  if(count!==1)return message('Choose a single file.',true);
+  if(/\.hex$/i.test(file.name))return message('Use the OTA .bin file here. The .hex file is for USB.',true);
+  if(!/\.bin$/i.test(file.name)||file.size<8192||file.size>0x270000||file.size%4096)return message(invalid,true);
+  chosen=file;
+  try{
+    const header=new DataView(await file.slice(0,112).arrayBuffer());
+    if(chosen!==file)return;
+    const field=offset=>String.fromCharCode(...new Uint8Array(header.buffer,offset,32)).split('\0')[0];
+    const next=field(48);
+    if(header.getUint8(0)!==0xe9||header.getUint16(12,true)!==13||header.getUint32(32,true)!==0xabcd5432||
+       field(80)!=='codex-desk'||!/^\d+\.\d+\.\d+$/.test(next))throw invalid;
+    const current=version.split('.').map(Number), candidate=next.split('.').map(Number);
+    const difference=candidate.findIndex((part,i)=>part!==current[i]);
+    if(difference<0||candidate[difference]<current[difference])throw newer;
+    by('name').textContent=file.name;
+    by('detail').textContent='New version · '+next+' · '+Math.ceil(file.size/1024)+' KiB';
+    drop.className='selected';
+    start.disabled=false;
+  }catch(e){
+    if(chosen!==file)return;
+    chosen=null;
+    message(e===newer?newer:invalid,true);
+  }
+}
+input.onchange=()=>select(input.files);
+document.ondragover=document.ondrop=e=>e.preventDefault();
+drop.ondragover=e=>{e.preventDefault();if(!locked)drop.classList.add('over')};
+drop.ondragleave=()=>drop.classList.remove('over');
+drop.ondrop=e=>{e.preventDefault();drop.classList.remove('over');select(e.dataTransfer.files)};
+
+function post(ticket){
+  return new Promise((resolve,reject)=>{
+    const req=new XMLHttpRequest();
+    req.open('POST',ticket?'/update':'/authorize');
+    req.timeout=ticket?180000:40000;
+    req.setRequestHeader('X-Desk-Token',token);
+    if(ticket){
+      req.setRequestHeader('X-Desk-Ticket',ticket);
+      req.setRequestHeader('Content-Type','application/octet-stream');
+      req.upload.onprogress=e=>{
+        bar.value=Math.floor(100*e.loaded/chosen.size);
+        start.textContent=bar.value+'%';
+      };
+      req.upload.onload=()=>{bar.value=100;start.textContent='100%';message(verify)};
+    }
+    req.onerror=req.ontimeout=req.onabort=()=>reject(disconnected);
+    req.onload=()=>{
+      if(req.status===200)return resolve(req.responseText.trim());
+      const errors={
+        400:invalid,403:expired,408:ticket?disconnected:denied,409:ticket?newer:busy,
+        422:'Invalid signature. Download the signed firmware again.',
+        500:'Could not write firmware. Try again.'
+      };
+      reject(errors[req.status]||disconnected);
+    };
+    req.send(ticket?chosen:null);
+  });
+}
+start.onclick=async()=>{
+  if(locked||start.disabled||!chosen)return;
+  lock(true);
+  bar.value=0;
+  start.textContent='Authorizing…';
+  message(setup?'Preparing…':waiting);
+  try{
+    const ticket=await post(null);
+    if(!/^[a-f0-9]{1,128}$/i.test(ticket))throw expired;
+    start.textContent='0%';
+    bar.hidden=false;
+    message('Uploading…');
+    await post(ticket);
+    start.textContent='Restarting…';
+    message('Signature verified. If startup checks fail, the display will restore the previous version.');
+    by('note').textContent=setup?
+      'When the display restarts, reconnect to your usual Wi-Fi.':
+      'When the display restarts, reload this page to check the installed version.';
+  }catch(e){
+    bar.hidden=true;
+    start.textContent='Try again';
+    message(typeof e==='string'?e:disconnected,true);
+    lock(false);
+  }
+};
+reset();
+</script>
+</body></html>

@@ -1,0 +1,5 @@
+menu "Codex Desk"
+    config DESK_ROTATION_270
+        bool "Invert the native landscape orientation"
+        default n
+endmenu

@@ -1,0 +1,11 @@
+Codex Desk is an independent project. Reset data is provided by codex-reset.com
+(https://codex-reset.com/). The example screens use simulated events.
+
+The JD9853 panel driver is distributed with its original notice and Apache
+License 2.0 in components/esp_lcd_jd9853/.
+
+The Codex icon comes from Lobe Icons v1.107.0 (https://github.com/lobehub/lobe-icons).
+See tests/design/LobeHub-MIT.txt for the copyright and MIT license.
+
+The display uses Inter and Liberation Mono under the SIL Open Font License.
+See main/fonts/Inter-OFL.txt and main/fonts/OFL.txt.

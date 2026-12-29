@@ -1,0 +1,278 @@
+#include "screen/sim.h"
+#include "ui.h"
+#include "lvgl.h"
+#include <assert.h>
+#include <stdlib.h>
+#include <string.h>
+
+extern bool sim_motion_down, sim_motion_fail;
+extern unsigned sim_motion_saves;
+bool motion_is_locked(void);
+
+static lv_indev_drv_t pointer;
+static bool down;
+
+static void read_touch(lv_indev_drv_t *drv, lv_indev_data_t *data)
+{
+    (void)drv;
+    data->point = (lv_point_t){80, 80}; // Inside the QR code during setup.
+    data->state = down ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
+}
+
+static void touch(bool pressed)
+{
+    down = pressed;
+    lv_indev_read_timer_cb(pointer.read_timer);
+    assert(sim_motion_down == pressed);
+}
+
+static void tap(void)
+{
+    touch(true);
+    sim_advance(100);
+    touch(false);
+}
+
+static void burst(unsigned count)
+{
+    bool was_open = ui_details_visible();
+    for (unsigned i=0; i<count; ++i) {
+        if (i) sim_advance(75);
+        tap();
+        assert(ui_details_visible() == was_open);
+    }
+}
+
+static void double_tap(void)
+{
+    burst(2);
+    sim_advance(420);
+}
+
+void scenarios(void)
+{
+    // Synthetic events and setup values keep screenshots independent of real accounts.
+    time_t now = 1798554315;
+    sim_set_time(now);
+    ui_init();
+    lv_indev_drv_init(&pointer);
+    pointer.type = LV_INDEV_TYPE_POINTER;
+    pointer.read_cb = read_touch;
+    lv_indev_t *input = lv_indev_drv_register(&pointer);
+    assert(input);
+    watch_t w = {0};
+    ui_update(&w, LINK_WIFI);
+    sim_advance(500);
+    screenshot("wifi");
+    const uint32_t first_logo = sim_rows_crc(0,125);
+    sim_advance(440);
+    assert(sim_rows_crc(0,125) != first_logo);
+    assert(sim_brightness == 65);
+    w.forecast = (forecast_t){ .p24 = 11, .p48 = 20, .updated = now, .last_reset = now - 85000 };
+    w.timeline = (timeline_t){ .updated = now, .announced = now - 85000, .observed = now - 85000 };
+    ui_update(&w, LINK_UP);
+    sim_advance(300);
+    screenshot("wifi-connected");
+    sim_advance(350);
+    screenshot("quiet");
+    burst(3);
+    sim_advance(450);
+    assert(!ui_details_visible() && sim_brightness == 65);
+    tap();
+    assert(!ui_details_visible());
+    sim_advance(420);
+    tap();
+    assert(!ui_details_visible());
+    sim_advance(420);
+    double_tap();
+    assert(ui_details_visible());
+    screenshot("quiet-details");
+    burst(4);
+    sim_advance(500);
+    assert(ui_details_visible() && sim_brightness == 20);
+    burst(4);
+    sim_advance(1650);
+    assert(ui_details_visible() && sim_brightness == 65);
+    double_tap();
+    assert(!ui_details_visible());
+    // History loaded after a restart should not replay a long-past reset.
+    watch_t history = w;
+    history.timeline.announced = history.timeline.observed = now - 940;
+    history.timeline.observed_at = now - 910;
+    ui_update(&history,LINK_UP);
+    uint32_t historical = sim_rows_crc(0,171);
+    sim_advance(970);
+    assert(sim_rows_crc(0,171) == historical);
+    sim_set_time(now);
+    w.forecast.signal_at = now - 120;
+    strcpy(w.forecast.post.text, "Reset expected at 16:00.");
+    w.timeline.preview_at = w.forecast.signal_at;
+    ui_update(&w, LINK_UP);
+    screenshot("signal");
+    w.forecast.banked_signal = true;
+    ui_update(&w, LINK_UP);
+    screenshot("banked");
+    w.forecast.banked_signal = false;
+    w.forecast.target = now + 2085 + 86400;
+    w.forecast.deadline = true;
+    ui_update(&w, LINK_UP);
+    screenshot("deadline");
+    w.forecast.target -= 86400;
+    w.forecast.deadline = false;
+    ui_update(&w, LINK_UP);
+    screenshot("expected");
+    const uint32_t timer = sim_rows_crc(55, 126);
+    const uint32_t scheduled_time = sim_rows_crc(128, 171);
+    sim_advance(1100);
+    screenshot("ticking");
+    assert(sim_rows_crc(55, 126) != timer);
+    assert(sim_rows_crc(128, 171) == scheduled_time);
+    assert(sim_brightness == 100);
+    burst(4);
+    sim_advance(140);
+    assert(sim_brightness > 20 && sim_brightness < 65);
+    sim_advance(420);
+    screenshot("brightness");
+    assert(sim_brightness == 20 && sim_rows_crc(128,171) != scheduled_time);
+    sim_advance(1100);
+    assert(sim_brightness == 20 && sim_rows_crc(128,171) == scheduled_time);
+    double_tap();
+    assert(ui_details_visible());
+    screenshot("summary");
+    strcpy(w.forecast.post.text, "Reset planned for 16:00.");
+    w.forecast.post.original = true;
+    ui_update(&w, LINK_UP);
+    screenshot("pre-details");
+    strcpy(w.forecast.post.text, "Reset planned for 16:00. We will post an update when it goes live.");
+    ui_update(&w, LINK_UP);
+    assert(!ui_scroll_offset());
+    sim_advance(4700);
+    assert(ui_scroll_offset() > 0);
+    screenshot("pre-scroll");
+    int saved_scroll = ui_scroll_offset();
+    ui_ota_confirm(true);
+    screenshot("ota-confirm");
+    const uint32_t confirmation = sim_rows_crc(0,171);
+    sim_advance(16000);
+    burst(4);
+    assert(sim_brightness == 20 && sim_rows_crc(0,171) == confirmation);
+    ui_ota_confirm(false);
+    // At most one 35 ms refresh interval of rounding at 38 px/s.
+    assert(ui_details_visible() && abs(saved_scroll - ui_scroll_offset()) <= 2);
+    double_tap();
+    assert(!ui_details_visible());
+    now = w.forecast.target;
+    sim_set_time(now - 1);
+    w.forecast.updated = w.timeline.updated = now - 1;
+    ui_update(&w, LINK_UP);
+    assert(watch_view(&w, sim_time(NULL)).phase == EXPECTED);
+    const uint32_t expected_background = sim_rows_crc(0, 0);
+    sim_advance(1100); // Cross zero without a network update.
+    screenshot("waiting");
+    assert(watch_view(&w, sim_time(NULL)).phase == VERIFYING);
+    assert(sim_rows_crc(0, 0) != expected_background);
+    w.timeline.announced = w.timeline.observed = now;
+    sim_set_time(now += 120);
+    w.timeline.observed_at = w.timeline.updated = now;
+    strcpy(w.timeline.post.text, "The reset is live.");
+    w.timeline.post.original = true;
+    ui_update(&w, LINK_UP);
+    sim_advance(910);
+    screenshot("wave");
+    const uint32_t wave = sim_rows_crc(0,171);
+    sim_advance(1440);
+    screenshot("check");
+    const uint32_t tick = sim_rows_crc(0,171);
+    assert(sim_brightness == 20 && tick != wave);
+    sim_advance(1100);
+    screenshot("detected");
+    const uint32_t observed = sim_rows_crc(0,171);
+    assert(tick != observed);
+    ui_update(&w, LINK_UP);
+    sim_advance(970);
+    assert(sim_rows_crc(0,171) == observed);
+    // Refining the observation time for the same announcement is not a
+    // second reset. Both times are in the same display minute.
+    w.timeline.observed_at += 2;
+    w.timeline.updated = sim_time(NULL);
+    ui_update(&w, LINK_UP);
+    sim_advance(970);
+    assert(sim_rows_crc(0,171) == observed);
+    burst(4);
+    sim_advance(1600);
+    assert(!ui_details_visible() && sim_brightness == 65);
+    double_tap();
+    assert(ui_details_visible());
+    screenshot("details");
+    strcpy(w.timeline.post.text, "The reset is live. We have seen it on the accounts we monitor.");
+    ui_update(&w, LINK_UP);
+    sim_advance(5000);
+    screenshot("scroll");
+    assert(ui_details_visible() && ui_scroll_offset() > 0);
+    sim_advance(26000);
+    assert(!ui_details_visible());
+    memset(w.timeline.post.text, 'W', sizeof(w.timeline.post.text)-1);
+    ui_update(&w, LINK_UP);
+    double_tap();
+    sim_advance(16000);
+    assert(ui_details_visible() && ui_scroll_offset() > 0);
+    double_tap();
+    assert(!ui_details_visible());
+    assert(!sim_motion_saves);
+    touch(true);
+    sim_advance(4999);
+    touch(false);
+    assert(!sim_motion_saves);
+    touch(true);
+    sim_advance(4500);
+    lv_indev_wait_release(input); // Force LV_EVENT_PRESS_LOST.
+    touch(false);
+    sim_advance(700);
+    assert(!sim_motion_saves);
+
+    touch(true);
+    sim_advance(2500);
+    screenshot("lock-progress");
+    sim_advance(2499);
+    assert(!sim_motion_saves);
+    sim_advance(1);
+    touch(true);
+    assert(motion_is_locked() && sim_motion_saves == 1);
+    screenshot("lock-feedback");
+    sim_advance(5500);
+    touch(false);
+    sim_advance(2000);
+    assert(motion_is_locked() && sim_motion_saves == 1);
+    screenshot("locked");
+    sim_motion_fail = true;
+    touch(true);
+    sim_advance(5500);
+    touch(false);
+    sim_motion_fail = false;
+    assert(motion_is_locked() && sim_motion_saves == 2);
+    screenshot("lock-failed");
+    sim_advance(2000);
+    ui_update(&w, LINK_RETRY);
+    screenshot("error");
+    ui_show_setup("Desk-DEMO", "example-only");
+    screenshot("setup");
+    const uint32_t portal = sim_rows_crc(0,171);
+    ui_ota(OTA_SCREEN_RECEIVE,64);
+    screenshot("ota-receive");
+    assert(portal != sim_rows_crc(0,171));
+    ui_ota(OTA_SCREEN_VERIFY,100);
+    screenshot("ota-verify");
+    ui_ota(OTA_SCREEN_REBOOT,100);
+    screenshot("ota-reboot");
+    ui_ota(OTA_SCREEN_ERROR,0);
+    screenshot("ota-error");
+    ui_ota(OTA_SCREEN_IDLE,0);
+    assert(portal == sim_rows_crc(0,171));
+    touch(true);
+    sim_advance(2500);
+    screenshot("setup-progress");
+    sim_advance(2500);
+    touch(false);
+    assert(!motion_is_locked() && sim_motion_saves == 3);
+    screenshot("setup-unlocked");
+}
