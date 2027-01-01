@@ -65,7 +65,7 @@ static lv_obj_t *screen;
 
 enum { HINT_MS = 500, LOCK_MS = 3000, RESULT_MS = 1800, TAP_MS = 380, SWIPE_PX = 12,
        POST_WIDTH = 280, POST_SPEED = 38, PAUSE_MS = 1500,
-       NIGHT_LEVEL = 2, DAY_LEVEL = 100, DIM_LEVEL = 20, RAMP_MS = 380, LEVEL_MS = 1480,
+       NIGHT_LEVEL = 2, DAY_LEVEL = 100, LEVEL_MS = 1480,
        ARRIVAL_MS = 570, WAVE_MS = 3330 };
 static struct {
     bool down, ignored, can_open, sliding;
@@ -76,11 +76,11 @@ static struct {
 } press;
 static struct {
     bool showing;
-    uint8_t level, target, from, restore;
+    uint8_t level;
     time_t checked_minute;
     int period;
     uint32_t started;
-} backlight = {.level = NIGHT_LEVEL, .target = NIGHT_LEVEL};
+} backlight = {.level = NIGHT_LEVEL};
 static struct {
     enum { STILL, CONNECTING, ARRIVING, CELEBRATING } kind;
     uint32_t started, frame, background;
@@ -102,7 +102,6 @@ static struct {
 } scroll;
 static const lv_area_t strip = {20, 118, 299, 158};
 static const lv_area_t details_level = {0, 48, 319, 85};
-static const lv_area_t caption_level = {0, 126, 319, 171};
 
 #ifdef DESK_HOST
 bool ui_details_visible(void) { return details; }
@@ -339,8 +338,7 @@ static void schedule_level(time_t now)
     int period = 2 * (local.tm_year * 366 + local.tm_yday) + day;
     if (backlight.period == period) return;
     backlight.period = period;
-    backlight.restore = 0;
-    backlight.target = day ? DAY_LEVEL : NIGHT_LEVEL;
+    set_level(day ? DAY_LEVEL : NIGHT_LEVEL);
     if (press.sliding && press.down) press.ignored = true;
     if (backlight.showing) {
         backlight.showing = false;
@@ -348,45 +346,23 @@ static void schedule_level(time_t now)
     }
 }
 
-static void refresh_level(void)
-{
-    int target = backlight.target;
-    if (backlight.showing) {
-        uint32_t age = lv_tick_elaps(backlight.started);
-        if (age <= RAMP_MS) {
-            int amount = ease256(age,0,RAMP_MS);
-            target = (backlight.from * (256 - amount) + target * amount + 128) >> 8;
-        }
-        bool done = age >= LEVEL_MS;
-        if (done || target != backlight.level) {
-            lv_obj_invalidate_area(screen,details ? &details_level : &caption_level);
-        }
-        if (done) backlight.showing = false;
-    }
-    set_level(target);
-}
-
 static void draw_level(lv_draw_ctx_t *ctx)
 {
     uint32_t bg = paper(), ink = foreground(bg);
     // Keep the post readable while adjusting brightness in the details view.
-    int x = setup ? 162 : 0, cx = setup ? 180 : 31, cy = details ? 67 : 144;
-    const lv_area_t *area = details ? &details_level : &caption_level;
-    int y = setup ? 133 : area->y1;
-    rect(ctx,x,y,320-x,area->y2-y+1,0,bg);
+    const int cx = 31, cy = 67, left = 55, length = 187;
+    rect(ctx,0,details_level.y1,320,lv_area_get_height(&details_level),0,bg);
     rect(ctx,cx-6,cy-6,12,12,6,ink);
     for (int i=0; i<360; i+=45) {
         int dx = lv_trigo_sin(i+90), dy = lv_trigo_sin(i);
         line_segment(ctx,cx+dx*9/32767,cy+dy*9/32767,
                      cx+dx*12/32767,cy+dy*12/32767,2,ink);
     }
-    int left = setup ? 198 : 55, length = setup ? 67 : 187;
     rect(ctx,left,cy-3,length,6,3,shade(bg,ink,56));
     rect(ctx,left,cy-3,LV_MAX(2,(length*backlight.level+50)/100),6,3,ink);
     char n[8];
     snprintf(n,sizeof n,"%d%%",backlight.level);
-    if (setup) type(ctx,310-width(S14,n,0),149,S14,ink,0,n);
-    else right(ctx,cy+6,ink,n);
+    right(ctx,cy+6,ink,n);
 }
 
 // Replace the caption, leaving the title or the pairing QR visible.
@@ -395,7 +371,7 @@ static void draw_feedback(lv_event_t *event)
     if (updating() || holding) return;
     lv_draw_ctx_t *ctx = lv_event_get_draw_ctx(event);
     if (!feedback_active()) {
-        if (backlight.showing) draw_level(ctx);
+        if (details && backlight.showing) draw_level(ctx);
         return;
     }
     uint32_t bg = paper(), ink = foreground(bg);
@@ -672,8 +648,7 @@ static void draw(lv_event_t *event)
     draw_body(ctx,ink,0);
 }
 
-// Wait one inter-tap interval before committing a double tap, so a four-tap
-// gesture never opens the post. A three-tap burst expires without acting.
+// Only an isolated double tap toggles details. Ignore longer bursts.
 static void finish_taps(void)
 {
     if (!press.taps || lv_tick_elaps(press.last_tap) <= TAP_MS) return;
@@ -719,7 +694,10 @@ static void refresh(lv_timer_t *timer)
 {
     time_t now = time(NULL);
     if (!setup) schedule_level(now);
-    refresh_level();
+    if (backlight.showing && lv_tick_elaps(backlight.started) >= LEVEL_MS) {
+        backlight.showing = false;
+        lv_obj_invalidate_area(screen, &details_level);
+    }
     if (updating()) return;
     if (holding == BOOT_SCREEN_HOLD) {
         const lv_area_t bar = {20,141,299,146};
@@ -816,9 +794,8 @@ static void track_swipe(lv_event_t *ev)
     if (!step) return;
     press.origin.x += 2 * step;
     backlight.showing = true;
-    backlight.restore = 0;
-    backlight.from = backlight.target = LV_CLAMP(NIGHT_LEVEL, backlight.level + step, DAY_LEVEL);
-    refresh_level();
+    set_level(LV_CLAMP(NIGHT_LEVEL, backlight.level + step, DAY_LEVEL));
+    lv_obj_invalidate_area(screen, &details_level);
 }
 
 static void touch(lv_event_t *ev)
@@ -855,22 +832,9 @@ static void touch(lv_event_t *ev)
     }
     if (code != LV_EVENT_SHORT_CLICKED || press.ignored || press.sliding || press.result || updating() ||
         lv_tick_elaps(press.started) >= TAP_MS) return;
-    finish_taps();
     if (!press.taps) press.can_open = live() && !setup;
     press.last_tap = lv_tick_get();
-    if (++press.taps < 4) return;
-    press.taps = 0;
-    if (backlight.restore) {
-        backlight.target = backlight.restore;
-        backlight.restore = 0;
-    } else {
-        backlight.restore = backlight.target;
-        backlight.target = DIM_LEVEL;
-    }
-    backlight.showing = true;
-    backlight.started = press.last_tap;
-    backlight.from = backlight.level;
-    lv_obj_invalidate(screen);
+    ++press.taps;
 }
 
 void ui_release(const char *version)
@@ -924,7 +888,6 @@ static void ota_change(bool previous)
             press.result = NULL;
             effect.kind = STILL;
             backlight.showing = false;
-            refresh_level();
         } else {
             if (details) opened += lv_tick_elaps(ota.started);
             refresh(NULL);
@@ -984,8 +947,7 @@ static void label(int x, int y, const lv_font_t *font, uint32_t color, const cha
 void ui_show_setup(const char *ssid, const char *password)
 {
     setup = true;
-    backlight.target = DAY_LEVEL;
-    refresh_level();
+    set_level(DAY_LEVEL);
     effect.kind = STILL;
     lv_obj_invalidate(screen);
     lv_obj_t *paper = lv_obj_create(screen);

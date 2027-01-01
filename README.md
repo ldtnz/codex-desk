@@ -36,6 +36,5 @@ When there's no update arrow, hold **BOOT** for 3 seconds and release. If an upd
 
 - **Double-tap** to open or close details. In details, swipe right to brighten or left to dim.
 - **Hold for 3 seconds** to lock the current orientation or resume automatic rotation.
-- **Tap four times** to switch to 20% brightness or restore the previous level.
 
 Brightness resets to **2% at midnight** and **100% at 08:00** (CET/CEST). Manual changes last until the next reset.

@@ -63,6 +63,21 @@ static void double_tap(void)
     sim_advance(420);
 }
 
+// On a static screen, catch even a temporary brightness overlay as well as a
+// delayed double tap after the gesture recognition interval has elapsed.
+static void four_taps_ignored(void)
+{
+    const uint32_t before = sim_rows_crc(0,171);
+    const bool details = ui_details_visible();
+    const uint8_t level = sim_brightness;
+    burst(4);
+    for (unsigned i=0; i<=5; ++i) {
+        if (i) sim_advance(100);
+        assert(sim_brightness == level && ui_details_visible() == details);
+        assert(sim_rows_crc(0,171) == before);
+    }
+}
+
 static void boot_update(void)
 {
     const uint32_t idle = sim_rows_crc(0,171);
@@ -87,6 +102,7 @@ static void boot_update(void)
     screenshot("ota-download");
     ui_ota(OTA_SCREEN_RECEIVE,63);
     assert(sim_rows_crc(0,55) != download);
+    four_taps_ignored();
     ui_ota(OTA_SCREEN_IDLE,0);
     assert(sim_rows_crc(0,171) == idle);
 
@@ -127,6 +143,7 @@ static void schedule(void)
         ui_update(&w, LINK_UP);
         sim_advance(3400);
         assert(sim_brightness == 2);
+        four_taps_ignored();
 
         time_t morning = midnight + 8*3600;
         sim_set_time(morning-90);
@@ -135,6 +152,8 @@ static void schedule(void)
         double_tap();
         swipe(20,120);
         assert(ui_details_visible() && sim_brightness == 52);
+        sim_advance(1600);
+        four_taps_ignored();
         sim_set_time(morning-1);
         sim_advance(100);
         assert(sim_brightness == 52);
@@ -215,6 +234,7 @@ void scenarios(void)
     burst(3);
     sim_advance(450);
     assert(!ui_details_visible() && sim_brightness == 100);
+    four_taps_ignored();
     tap();
     assert(!ui_details_visible());
     sim_advance(420);
@@ -232,6 +252,8 @@ void scenarios(void)
     assert(ui_details_visible() && sim_brightness == 40);
     assert(sim_rows_crc(118,171) == post);
     screenshot("swipe");
+    sim_advance(1600);
+    four_taps_ignored();
     touch(true);
     finger.y = 140;
     touch(true);
@@ -254,14 +276,8 @@ void scenarios(void)
     assert(sim_brightness == 100);
     touch(false);
     finger.x = 80;
-    burst(4);
-    sim_advance(500);
-    assert(ui_details_visible() && sim_brightness == 20);
-    burst(4);
-    sim_advance(1650);
-    assert(ui_details_visible() && sim_brightness == 100);
     double_tap();
-    assert(!ui_details_visible());
+    assert(!ui_details_visible() && sim_brightness == 100);
     // History loaded after a restart should not replay a long-past reset.
     watch_t history = w;
     history.timeline.announced = history.timeline.observed = now - 940;
@@ -298,17 +314,15 @@ void scenarios(void)
     assert(sim_rows_crc(128, 171) == scheduled_time);
     ui_update(&w, LINK_UP);
     assert(sim_brightness == 100);
-    burst(4);
-    sim_advance(140);
-    assert(sim_brightness > 20 && sim_brightness < 100);
-    sim_advance(420);
-    screenshot("brightness");
-    assert(sim_brightness == 20 && sim_rows_crc(128,171) != scheduled_time);
-    sim_advance(1100);
-    assert(sim_brightness == 20 && sim_rows_crc(128,171) == scheduled_time);
     double_tap();
     assert(ui_details_visible());
     screenshot("summary");
+    const uint32_t summary = sim_rows_crc(48,85);
+    swipe(240,80);
+    screenshot("brightness");
+    assert(sim_brightness == 20 && sim_rows_crc(48,85) != summary);
+    sim_advance(1600);
+    assert(sim_brightness == 20 && sim_rows_crc(48,85) == summary);
     strcpy(w.forecast.post.text, "Reset planned for 16:00.");
     w.forecast.post.original = true;
     ui_update(&w, LINK_UP);
@@ -324,7 +338,7 @@ void scenarios(void)
     screenshot("ota-confirm");
     const uint32_t confirmation = sim_rows_crc(0,171);
     sim_advance(16000);
-    burst(4);
+    four_taps_ignored();
     assert(sim_brightness == 20 && sim_rows_crc(0,171) == confirmation);
     ui_ota_confirm(false);
     // At most one 35 ms refresh interval of rounding at 38 px/s.
@@ -368,12 +382,13 @@ void scenarios(void)
     ui_update(&w, LINK_UP);
     sim_advance(970);
     assert(sim_rows_crc(0,171) == observed);
-    burst(4);
-    sim_advance(1600);
-    assert(!ui_details_visible() && sim_brightness == 100);
+    assert(!ui_details_visible() && sim_brightness == 20);
+    four_taps_ignored();
     double_tap();
     assert(ui_details_visible());
     screenshot("details");
+    swipe(80,240);
+    assert(sim_brightness == 100);
     strcpy(w.timeline.post.text, "The reset is live. We have seen it on the accounts we monitor.");
     ui_update(&w, LINK_UP);
     sim_advance(5000);
