@@ -11,6 +11,7 @@ static inline bool update_version(const char *text, uint32_t parts[3])
     size_t i = 0;
     for (unsigned n = 0; n < 3; n++) {
         if (i == 32 || text[i] < '0' || text[i] > '9') return false;
+        if (text[i] == '0' && i + 1 < 32 && text[i+1] >= '0' && text[i+1] <= '9') return false;
         uint32_t v = 0;
         while (i < 32 && text[i] >= '0' && text[i] <= '9') {
             unsigned digit = text[i++] - '0';

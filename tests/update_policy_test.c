@@ -11,6 +11,7 @@ int main(void)
     assert(!update_newer("1.2.99", "1.3.0"));
     assert(!update_newer("1.4", "1.3.0"));
     assert(!update_newer("1.4.0-rc", "1.3.0"));
+    assert(!update_newer("1.04.0", "1.3.0"));
     assert(!update_newer("4294967296.0.0", "1.3.0"));
     char malformed[32];
     memset(malformed, '0', sizeof malformed);

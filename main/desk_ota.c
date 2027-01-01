@@ -127,12 +127,16 @@ static bool valid_request(httpd_req_t *req)
 static esp_err_t page(httpd_req_t *req)
 {
     if (!host_allowed(req)) return fail(req, "403 Forbidden");
-    char head[384];
+    char head[384], latest[32] = {0};
+    if (!access_point && lvgl_port_lock(100)) {
+        strlcpy(latest, ui_latest(), sizeof latest);
+        lvgl_port_unlock();
+    }
     snprintf(head, sizeof head,
         "<!doctype html><html lang=en><head><meta charset=utf-8>"
         "<meta name=viewport content='width=device-width,initial-scale=1'>"
-        "<meta name=desk data-token='%s' data-version='%s' data-ap='%d'>",
-        token, esp_app_get_description()->version, access_point);
+        "<meta name=desk data-token='%s' data-version='%s' data-ap='%d' data-latest='%s'>",
+        token, esp_app_get_description()->version, access_point, latest);
     httpd_resp_set_type(req, "text/html; charset=utf-8");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     httpd_resp_set_hdr(req, "X-Frame-Options", "DENY");

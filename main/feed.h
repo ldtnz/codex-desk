@@ -37,3 +37,8 @@ bool feed_timeline(const char *prefix, size_t length, timeline_t *out);
 
 // Only accept a complete matching tweet from the newest part of /api/feed.
 bool feed_post(const char *prefix, size_t length, int64_t at, const char *id, post_t *out);
+
+// Empty version means current. Leave the last known result unchanged on error.
+#define RELEASE_BYTES 16384
+bool feed_release(const char *json, size_t length, const char *running,
+                  size_t capacity, char version[32]);

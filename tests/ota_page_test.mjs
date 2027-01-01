@@ -9,7 +9,7 @@ assert.ok(html.startsWith('<title>'));
 assert.ok(html.trimEnd().endsWith('</html>'));
 const script = html.match(/<script>([\s\S]+?)<\/script>/)[1];
 
-function page(ap = '0') {
+function page(ap = '0', latest) {
   const elements = {};
   for (const [, id] of html.matchAll(/ id="(\w+)"/g)) {
     elements[id] = { setAttribute(key, value) { this[key] = value; }, classList: new Set() };
@@ -18,7 +18,7 @@ function page(ap = '0') {
   const document = {
     querySelector(selector) {
       assert.equal(selector, 'meta[name=desk]');
-      return { dataset: { ap, version: '1.3.0', token: 'test' } };
+      return { dataset: { ap, version: '1.3.0', token: 'test', latest } };
     },
     getElementById: id => elements[id]
   };
@@ -46,6 +46,30 @@ function page(ap = '0') {
     await tick();
   }
   return { ...elements, requests, pick, drag: drop };
+}
+
+for (const latest of [undefined, '', '1.3.0', '1.2.99', '1.3', 'v1.4.0', '1.4.0-beta', '1.04.0',
+                      '1.4.4294967296', '1.4.0/other', '1.4.0?x', 'https://example.com']) {
+  const ui = page('0', latest);
+  assert.equal(ui.download.hidden, true);
+  assert.equal(ui.download.href, undefined);
+  assert.equal(ui.requests.length, 0);
+}
+assert.equal(page('1', '1.4.0').download.hidden, true);
+{
+  const ui = page('0', '1.10.0');
+  assert.equal(ui.download.hidden, false);
+  assert.match(ui.download.textContent, /Download v1\.10\.0/);
+  assert.equal(ui.download.href, 'https://github.com/ldtnz/codex-desk/releases/download/v1.10.0/Codex-Desk-1.10.0-OTA.bin');
+  assert.equal(ui.requests.length, 0);
+  assert.equal(ui.start.disabled, true);
+  await ui.pick(image());
+  const sent = ui.start.onclick();
+  assert.equal(ui.download.hidden, true);
+  assert.match(ui.status.textContent, /BOOT/);
+  ui.requests[0].reply(408);
+  await sent;
+  assert.equal(ui.download.hidden, false);
 }
 
 function image({ name = 'ota.bin', version = '1.10.0', project = 'codex-desk', chip = 13, size = 8192 } = {}) {

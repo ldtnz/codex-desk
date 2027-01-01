@@ -29,7 +29,7 @@ enum {
 
 // Copy is shared by the status view, the connection and reset animations, and the details.
 static const struct {
-    const char *search, *clock, *sync, *error, *expired, *retry, *wifi_help;
+    const char *search, *clock, *sync, *error, *expired, *retry;
     const char *silence, *listening, *odds, *expected, *extra, *by, *at, *unknown;
     const char *pending, *unverified, *confirmed, *sample, *available, *incoming;
     const char *signal, *announcement, *last, *seen, *summary, *missing, *none;
@@ -38,7 +38,6 @@ static const struct {
 } copy = {
     .search = "Joining Wi-Fi", .clock = "Setting the time", .sync = "Checking for resets",
     .error = "No data", .expired = "Stale data", .retry = "Retrying automatically",
-    .wifi_help = "Hold BOOT for 3s to change Wi-Fi",
     .silence = "No reset announced", .listening = "Listening", .odds = "Odds",
     .expected = "Reset expected", .extra = "Banked reset", .by = "By", .at = "At",
     .unknown = "Time not announced", .pending = "Verifying", .unverified = "Waiting for confirmation",
@@ -46,7 +45,7 @@ static const struct {
     .available = "Available", .incoming = "Coming soon",
     .signal = "Signal", .announcement = "Announced", .last = "Last reset", .seen = "Detected",
     .summary = "Summary", .missing = "No text available", .none = "None",
-    .boot = "Hold BOOT for 3 seconds", .scan = "Scan QR code", .lock = "Lock rotation",
+    .boot = "Wi-Fi setup", .scan = "Scan QR code", .lock = "Lock rotation",
     .unlock = "Unlock rotation", .locked = "Rotation locked", .unlocked = "Auto rotation",
     .save_failed = "Save failed", .update = "Firmware update", .verify = "Checking signature",
     .restart = "Restarting", .failed = "Update failed", .confirm = "Update?", .approve = "Press BOOT to confirm"
@@ -55,27 +54,30 @@ static watch_t current;
 static link_t link_state;
 static view_t view;
 static bool details, setup, holding;
-static uint32_t opened, alert_start;
+static uint32_t opened;
 static int64_t notified[2];
-static bool alert;
+static char latest[32];
 static time_t clock_now;
 static lv_obj_t *screen;
 
-enum { HINT_MS = 500, LOCK_MS = 5000, RESULT_MS = 1800, TAP_MS = 380,
+enum { HINT_MS = 500, LOCK_MS = 3000, RESULT_MS = 1800, TAP_MS = 380, SWIPE_PX = 12,
        POST_WIDTH = 280, POST_SPEED = 38, PAUSE_MS = 1500,
-       NORMAL_LEVEL = 65, DIM_LEVEL = 20, RAMP_MS = 380, LEVEL_MS = 1480,
+       NIGHT_LEVEL = 2, DAY_LEVEL = 100, DIM_LEVEL = 20, RAMP_MS = 380, LEVEL_MS = 1480,
        ARRIVAL_MS = 570, WAVE_MS = 3330 };
 static struct {
-    bool down, ignored, can_open;
+    bool down, ignored, can_open, sliding;
+    lv_point_t origin;
     unsigned taps;
     uint32_t started, released, last_tap;
     const char *result;
 } press;
 static struct {
-    bool dim, showing;
-    uint8_t level, from;
+    bool showing;
+    uint8_t level, target, from, restore;
+    time_t checked_minute;
+    int period;
     uint32_t started;
-} backlight = {.level = NORMAL_LEVEL};
+} backlight = {.level = NIGHT_LEVEL, .target = NIGHT_LEVEL};
 static struct {
     enum { STILL, CONNECTING, ARRIVING, CELEBRATING } kind;
     uint32_t started, frame, background;
@@ -96,6 +98,8 @@ static struct {
     uint32_t duration;
 } scroll;
 static const lv_area_t strip = {20, 118, 299, 158};
+static const lv_area_t details_level = {0, 48, 319, 85};
+static const lv_area_t caption_level = {0, 126, 319, 171};
 
 #ifdef DESK_HOST
 bool ui_details_visible(void) { return details; }
@@ -247,18 +251,20 @@ static void draw_ota(lv_draw_ctx_t *ctx)
     }
 }
 
-static void draw_lock(lv_draw_ctx_t *ctx, int x, int y, uint32_t ink, uint32_t bg)
+static void draw_download(lv_draw_ctx_t *ctx, int x, int y, uint32_t ink)
 {
-    if (!motion_is_locked()) return;
-    rect(ctx, x + 2, y, 8, 10, 4, ink);
-    rect(ctx, x + 4, y + 2, 4, 7, 2, bg);
-    rect(ctx, x, y + 6, 12, 8, 2, ink);
-    rect(ctx, x + 5, y + 8, 2, 4, 1, bg);
+    line_segment(ctx,x,y,x,y+9,2,ink);
+    line_segment(ctx,x-4,y+5,x,y+9,2,ink);
+    line_segment(ctx,x+4,y+5,x,y+9,2,ink);
+    line_segment(ctx,x-6,y+13,x+6,y+13,2,ink);
 }
 
 static bool live(void)
 {
-    return link_state == LINK_UP && view.phase != STALE && view.phase != SEARCHING && !holding;
+    // A missed request does not invalidate a still-fresh reset or countdown.
+    // watch_view rechecks the relevant source timestamps on every refresh.
+    bool usable = link_state == LINK_UP || link_state == LINK_RETRY || link_state == LINK_LIMIT;
+    return usable && view.phase != STALE && view.phase != SEARCHING && !holding;
 }
 
 static uint32_t paper(void)
@@ -279,7 +285,8 @@ static uint32_t foreground(uint32_t bg) { return bg == DARK || bg == BLUE ? WHIT
 
 static bool feedback_active(void)
 {
-    return press.result || (press.down && !press.ignored && lv_tick_elaps(press.started) >= HINT_MS);
+    return press.result || (press.down && !press.ignored && !press.sliding &&
+                            lv_tick_elaps(press.started) >= HINT_MS);
 }
 
 static void set_level(int level)
@@ -287,10 +294,30 @@ static void set_level(int level)
     if (backlight.level != level) board_set_brightness(backlight.level = level);
 }
 
+// The first synchronized time chooses a level. Manual changes then last until
+// the next local midnight or 08:00, even across a daylight-saving transition.
+static void schedule_level(time_t now)
+{
+    if (now < 1735689600 || now / 60 == backlight.checked_minute) return;
+    backlight.checked_minute = now / 60;
+    struct tm local;
+    localtime_r(&now, &local);
+    bool day = local.tm_hour >= 8;
+    int period = 2 * (local.tm_year * 366 + local.tm_yday) + day;
+    if (backlight.period == period) return;
+    backlight.period = period;
+    backlight.restore = 0;
+    backlight.target = day ? DAY_LEVEL : NIGHT_LEVEL;
+    if (press.sliding && press.down) press.ignored = true;
+    if (backlight.showing) {
+        backlight.showing = false;
+        lv_obj_invalidate(screen);
+    }
+}
+
 static void refresh_level(void)
 {
-    if (alert && lv_tick_elaps(alert_start) >= 45000) alert = false;
-    int target = backlight.dim ? DIM_LEVEL : alert ? 100 : NORMAL_LEVEL;
+    int target = backlight.target;
     if (backlight.showing) {
         uint32_t age = lv_tick_elaps(backlight.started);
         if (age <= RAMP_MS) {
@@ -299,8 +326,7 @@ static void refresh_level(void)
         }
         bool done = age >= LEVEL_MS;
         if (done || target != backlight.level) {
-            const lv_area_t area = {0,118,319,171};
-            lv_obj_invalidate_area(screen,&area);
+            lv_obj_invalidate_area(screen,details ? &details_level : &caption_level);
         }
         if (done) backlight.showing = false;
     }
@@ -310,24 +336,24 @@ static void refresh_level(void)
 static void draw_level(lv_draw_ctx_t *ctx)
 {
     uint32_t bg = paper(), ink = foreground(bg);
-    int x = setup ? 162 : 0, cx = setup ? 180 : 31, spacing = setup ? 7 : 19;
-    int y = setup ? 133 : details ? 118 : 126;
-    rect(ctx,x,y,320-x,172-y,0,bg);
-    rect(ctx,cx-6,138,12,12,6,ink);
+    // Keep the post readable while adjusting brightness in the details view.
+    int x = setup ? 162 : 0, cx = setup ? 180 : 31, cy = details ? 67 : 144;
+    const lv_area_t *area = details ? &details_level : &caption_level;
+    int y = setup ? 133 : area->y1;
+    rect(ctx,x,y,320-x,area->y2-y+1,0,bg);
+    rect(ctx,cx-6,cy-6,12,12,6,ink);
     for (int i=0; i<360; i+=45) {
         int dx = lv_trigo_sin(i+90), dy = lv_trigo_sin(i);
-        line_segment(ctx,cx+dx*9/32767,144+dy*9/32767,
-                     cx+dx*12/32767,144+dy*12/32767,2,ink);
+        line_segment(ctx,cx+dx*9/32767,cy+dy*9/32767,
+                     cx+dx*12/32767,cy+dy*12/32767,2,ink);
     }
-    int bars = (backlight.level + 5) / 10;
-    for (int i=0; i<10; ++i) {
-        rect(ctx,(setup ? 198 : 55) + spacing*i,141,spacing-3,6,2,
-             i < bars ? ink : shade(bg,ink,56));
-    }
+    int left = setup ? 198 : 55, length = setup ? 67 : 187;
+    rect(ctx,left,cy-3,length,6,3,shade(bg,ink,56));
+    rect(ctx,left,cy-3,LV_MAX(2,(length*backlight.level+50)/100),6,3,ink);
     char n[8];
-    snprintf(n,sizeof n,"%d/10",bars);
-    if (setup) type(ctx,274,149,S14,ink,0,n);
-    else right(ctx,150,ink,n);
+    snprintf(n,sizeof n,"%d%%",backlight.level);
+    if (setup) type(ctx,310-width(S14,n,0),149,S14,ink,0,n);
+    else right(ctx,cy+6,ink,n);
 }
 
 // Replace the caption, leaving the title or the pairing QR visible.
@@ -429,6 +455,13 @@ static void draw_details(lv_draw_ctx_t *ctx, uint32_t ink)
         type(ctx,20,73,S18,ink,0,status);
     }
     type(ctx,20,112,&desk_small,ink,0,!d.text || d.original ? "Post" : copy.summary);
+    if (*latest) {
+        snprintf(value,sizeof value,"Update %s",latest);
+        const char *notice = width(&desk_small,value,0) <= 170 ? value : "Update available";
+        int x = 300-width(&desk_small,notice,0);
+        draw_download(ctx,x-17,99,ink);
+        type(ctx,x,112,&desk_small,ink,0,notice);
+    }
     const lv_area_t *old_clip = ctx->clip_area;
     lv_area_t clip;
     if (!_lv_area_intersect(&clip, old_clip, &strip)) return;
@@ -437,9 +470,9 @@ static void draw_details(lv_draw_ctx_t *ctx, uint32_t ink)
     ctx->clip_area = old_clip;
 }
 
-static void draw_body(lv_draw_ctx_t *ctx, uint32_t bg, uint32_t ink, int shift)
+static void draw_body(lv_draw_ctx_t *ctx, uint32_t ink, int shift)
 {
-    draw_lock(ctx,68,28,ink,bg);
+    if (*latest) draw_download(ctx,74,28,ink);
 
     char at[32], note[80], timestamp[32], headline[48];
     stamp(at,sizeof at,clock_now,false);
@@ -447,9 +480,9 @@ static void draw_body(lv_draw_ctx_t *ctx, uint32_t bg, uint32_t ink, int shift)
     const lv_font_t *font = &desk_hero;
     int baseline = 119, tracking = -1;
     if (!live()) {
-        hero = holding ? "Wi-Fi" : link_state == LINK_WIFI ? copy.search : link_state == LINK_TIME ? copy.clock :
-            link_state == LINK_LIMIT || link_state == LINK_RETRY ? copy.error : view.phase == STALE ? copy.expired : copy.sync;
-        caption = holding ? copy.boot : link_state == LINK_WIFI || link_state == LINK_TIME ? copy.wifi_help : copy.retry;
+        hero = holding ? copy.boot : link_state == LINK_WIFI ? copy.search : link_state == LINK_TIME ? copy.clock :
+            view.phase == STALE ? copy.expired : link_state == LINK_LIMIT || link_state == LINK_RETRY ? copy.error : copy.sync;
+        caption = holding || link_state == LINK_WIFI || link_state == LINK_TIME ? "" : copy.retry;
     } else if (view.phase == QUIET) {
         hero = copy.listening;
         caption = copy.silence;
@@ -519,9 +552,8 @@ static void draw_connection(lv_draw_ctx_t *ctx)
     if (arrival < 128) {
         rect(ctx,70,126,180,31,9,BLUE);
         centered(ctx,147,S18,shade(WHITE,BLUE,arrival*2),effect.status);
-        if (t >= 8000) centered(ctx,166,MONO,WHITE,copy.wifi_help);
     } else {
-        draw_body(ctx,BLUE,shade(BLUE,WHITE,2*arrival-256),0);
+        draw_body(ctx,shade(BLUE,WHITE,2*arrival-256),0);
     }
 }
 
@@ -562,7 +594,7 @@ static void draw_reset(lv_draw_ctx_t *ctx)
             char at[32];
             stamp(at,sizeof at,clock_now,false);
             logo(ctx,20,17,false,ink);
-            draw_lock(ctx,68,28,ink,VIOLET);
+            if (*latest) draw_download(ctx,74,28,ink);
             right(ctx,40,ink,at);
             type(ctx,18,119,&desk_hero,ink,-1,copy.pending);
             type(ctx,20,149,S18,ink,0,copy.unverified);
@@ -585,7 +617,7 @@ static void draw_reset(lv_draw_ctx_t *ctx)
         int show = ease256(t,3040,WAVE_MS);
         uint32_t ink = shade(MINT,INK,show);
         logo(ctx,20,17,false,ink);
-        draw_body(ctx,MINT,ink,10-show*10/256);
+        draw_body(ctx,ink,10-show*10/256);
     }
 }
 
@@ -595,7 +627,6 @@ static void draw(lv_event_t *event)
     if (updating()) { draw_ota(ctx); return; }
     if (setup) {
         logo(ctx,170,5,true,WHITE);
-        draw_lock(ctx,293,12,MUTED,DARK);
         return;
     }
     if (effect.kind == CELEBRATING) { draw_reset(ctx); return; }
@@ -604,7 +635,7 @@ static void draw(lv_event_t *event)
     if (effect.kind == CONNECTING || effect.kind == ARRIVING) { draw_connection(ctx); return; }
     if (details) { draw_details(ctx,ink); return; }
     logo(ctx,20,17,false,ink);
-    draw_body(ctx,bg,ink,0);
+    draw_body(ctx,ink,0);
 }
 
 // Wait one inter-tap interval before committing a double tap, so a four-tap
@@ -652,6 +683,8 @@ static void advance_effect(view_t next, bool celebrate)
 
 static void refresh(lv_timer_t *timer)
 {
+    time_t now = time(NULL);
+    if (!setup) schedule_level(now);
     refresh_level();
     if (updating()) return;
     refresh_feedback();
@@ -659,7 +692,6 @@ static void refresh(lv_timer_t *timer)
         if (!press.down) finish_taps();
         return;
     }
-    time_t now = time(NULL);
     view_t next = watch_view(&current, now);
     bool changed = next.phase != view.phase || next.event != view.event;
     bool celebrate = false;
@@ -674,11 +706,7 @@ static void refresh(lv_timer_t *timer)
             if (!duplicate) {
                 details = false;
                 press.taps = 0;
-                if (!backlight.dim) {
-                    alert = true;
-                    alert_start = lv_tick_get();
-                    refresh_level();
-                }
+                backlight.showing = false;
                 if (kind && !next.extra) {
                     effect.announcement = source;
                     effect.was_waiting = view.phase == VERIFYING && !view.extra;
@@ -702,7 +730,8 @@ static void refresh(lv_timer_t *timer)
         } else {
             if (!timer) prepare_post(false);
             uint32_t elapsed = lv_tick_elaps(opened);
-            if (elapsed >= 15000 && elapsed >= PAUSE_MS + scroll.duration + 3600) {
+            if (!press.down && lv_tick_elaps(press.released) >= 15000 &&
+                elapsed >= PAUSE_MS + scroll.duration + 3600) {
                 details = false;
                 changed = true;
             } else if (elapsed > PAUSE_MS && scroll.duration) {
@@ -726,6 +755,34 @@ static void refresh(lv_timer_t *timer)
     clock_now = now;
 }
 
+static void track_swipe(lv_event_t *ev)
+{
+    lv_point_t point;
+    lv_indev_get_point(lv_event_get_indev(ev), &point);
+    int dx = point.x - press.origin.x, dy = point.y - press.origin.y;
+    if (!press.sliding) {
+        if (LV_ABS(dx) < SWIPE_PX && LV_ABS(dy) < SWIPE_PX) return;
+        press.taps = 0;
+        lv_obj_invalidate(screen);
+        if (!details || LV_ABS(dx) <= LV_ABS(dy)) {
+            press.ignored = true;
+            return;
+        }
+        press.sliding = true;
+    }
+    if (!details) return;
+    // Two pixels per percent. Keep the odd pixel for the next sample and
+    // discard excess travel at either limit so reversing always feels direct.
+    backlight.started = lv_tick_get();
+    int step = dx / 2;
+    if (!step) return;
+    press.origin.x += 2 * step;
+    backlight.showing = true;
+    backlight.restore = 0;
+    backlight.from = backlight.target = LV_CLAMP(NIGHT_LEVEL, backlight.level + step, DAY_LEVEL);
+    refresh_level();
+}
+
 static void touch(lv_event_t *ev)
 {
     lv_event_code_t code = lv_event_get_code(ev);
@@ -734,12 +791,17 @@ static void touch(lv_event_t *ev)
         motion_touch(true);
         press.down = true;
         press.ignored = updating() || holding;
+        press.sliding = false;
+        lv_indev_get_point(lv_event_get_indev(ev), &press.origin);
         press.started = lv_tick_get();
         if (press.result) lv_obj_invalidate(screen);
         press.result = NULL;
     }
+    if (press.down && !press.ignored && !press.result && code == LV_EVENT_PRESSING)
+        track_swipe(ev);
     // Process a held touch only with fresh input. A timer may precede a cancelled press.
-    if (press.down && !press.ignored && !press.result && (code == LV_EVENT_PRESSING || code == LV_EVENT_RELEASED)
+    if (press.down && !press.ignored && !press.sliding && !press.result &&
+        (code == LV_EVENT_PRESSING || code == LV_EVENT_RELEASED)
         && lv_tick_elaps(press.started) >= LOCK_MS) {
         if (!motion_toggle_lock()) press.result = copy.save_failed;
         else press.result = motion_is_locked() ? copy.locked : copy.unlocked;
@@ -753,20 +815,34 @@ static void touch(lv_event_t *ev)
             press.taps = 0;
         if (lv_tick_elaps(press.started) >= HINT_MS) lv_obj_invalidate(screen);
     }
-    if (code != LV_EVENT_SHORT_CLICKED || press.ignored || press.result || updating() ||
+    if (code != LV_EVENT_SHORT_CLICKED || press.ignored || press.sliding || press.result || updating() ||
         lv_tick_elaps(press.started) >= TAP_MS) return;
-    if (alert) { alert = false; refresh_level(); }
     finish_taps();
     if (!press.taps) press.can_open = live() && !setup;
     press.last_tap = lv_tick_get();
     if (++press.taps < 4) return;
     press.taps = 0;
-    backlight.dim = !backlight.dim;
+    if (backlight.restore) {
+        backlight.target = backlight.restore;
+        backlight.restore = 0;
+    } else {
+        backlight.restore = backlight.target;
+        backlight.target = DIM_LEVEL;
+    }
     backlight.showing = true;
     backlight.started = press.last_tap;
     backlight.from = backlight.level;
     lv_obj_invalidate(screen);
 }
+
+void ui_release(const char *version)
+{
+    if (!strcmp(latest,version)) return;
+    snprintf(latest,sizeof latest,"%s",version);
+    lv_obj_invalidate(screen);
+}
+
+const char *ui_latest(void) { return latest; }
 
 void ui_boot(bool held)
 {
@@ -835,7 +911,8 @@ void ui_ota_confirm(bool visible)
 
 void ui_init(void)
 {
-    board_set_brightness(NORMAL_LEVEL);
+    // Stay dim until the clock is synchronized to avoid a bright boot at night.
+    board_set_brightness(NIGHT_LEVEL);
     screen = lv_scr_act();
     lv_obj_clear_flag(screen, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_flag(screen, LV_OBJ_FLAG_CLICKABLE);
@@ -864,6 +941,8 @@ static void label(int x, int y, const lv_font_t *font, uint32_t color, const cha
 void ui_show_setup(const char *ssid, const char *password)
 {
     setup = true;
+    backlight.target = DAY_LEVEL;
+    refresh_level();
     effect.kind = STILL;
     lv_obj_invalidate(screen);
     lv_obj_t *paper = lv_obj_create(screen);

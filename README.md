@@ -19,10 +19,17 @@ Reset forecasts and confirmations come from **[codex-reset.com](https://codex-re
 
 ## Update over Wi-Fi
 
-Download the newer **OTA.bin** file from the [latest release](https://github.com/ldtnz/codex-desk/releases/latest). On the same Wi-Fi network, open [codex-desk.local](http://codex-desk.local/), choose the file and click **Update firmware**. When prompted, briefly press **BOOT**. Keep the display powered until it restarts.
+From version 1.3.2, the display checks GitHub at startup and every 6 hours. A small download arrow appears when a newer stable release is available. Double-tap to see the version. You choose when to install it.
+
+1. On the same Wi-Fi network, open [codex-desk.local](http://codex-desk.local/) and use the download link, or get the **OTA.bin** file from the [latest release](https://github.com/ldtnz/codex-desk/releases/latest).
+2. Choose that file on the update page and click **Update firmware**. Briefly press **BOOT** when prompted. Keep the display powered until it restarts.
 
 If the page won't open, hold **BOOT** for 3 seconds, release it and join the display's Wi-Fi. Open [192.168.4.1/update](http://192.168.4.1/update) to upload the file.
 
 ## Touch controls
 
-Double-tap for details. Tap four times to dim or restore the display. Hold for 5 seconds to lock or unlock rotation.
+- **Double-tap** to open or close details. In details, swipe right to brighten or left to dim.
+- **Hold for 3 seconds** to lock the current orientation or resume automatic rotation.
+- **Tap four times** to switch to 20% brightness or restore the previous level.
+
+Brightness resets to **2% at midnight** and **100% at 08:00** (CET/CEST). Manual changes last until the next reset.

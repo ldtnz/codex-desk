@@ -84,7 +84,5 @@ esp_err_t board_init(void)
     ESP_RETURN_ON_FALSE(lvgl_port_add_touch(&touch_port), ESP_FAIL, TAG, "LVGL touch");
 
     backlight_init();
-    /* A lower backlight deepens black on this IPS panel. */
-    board_set_brightness(70);
     return ESP_OK;
 }

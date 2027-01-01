@@ -1,5 +1,7 @@
 #include "feed.h"
+#include "update_policy.h"
 
+#include <stdio.h>
 #include <string.h>
 #include "cJSON.h"
 
@@ -109,15 +111,20 @@ static bool named(span_t key, const char *name)
     return (size_t)(key.end - key.p) == n + 2 && !memcmp(key.p + 1, name, n);
 }
 
-static cJSON *decode(span_t part)
+static cJSON *decode_bounded(span_t part, size_t bytes, size_t complexity)
 {
     size_t size = (size_t)(part.end - part.p);
-    if (size > 4096 || part.complexity > 96) return NULL;
+    if (size > bytes || part.complexity > complexity) return NULL;
     const char *end = NULL;
     cJSON *item = cJSON_ParseWithLengthOpts(part.p, size, &end, false);
     if (end == part.end) return item;
     cJSON_Delete(item);
     return NULL;
+}
+
+static cJSON *decode(span_t part)
+{
+    return decode_bounded(part, 4096, 96);
 }
 
 static const cJSON *field(const cJSON *object, const char *name)
@@ -187,6 +194,48 @@ static void plain_text(post_t *post, const char *input)
 static const char *string(const cJSON *item, const char *name)
 {
     return cJSON_GetStringValue(field(item, name));
+}
+
+static bool release_asset(const cJSON *assets, const char *version, size_t capacity)
+{
+    char name[64], url[160];
+    snprintf(name, sizeof name, "Codex-Desk-%s-OTA.bin", version);
+    snprintf(url, sizeof url, "https://github.com/ldtnz/codex-desk/releases/download/v%s/%s",
+             version, name);
+    const cJSON *asset;
+    cJSON_ArrayForEach(asset, assets) {
+        const cJSON *size = field(asset, "size");
+        if (equals(field(asset, "name"), name) && equals(field(asset, "state"), "uploaded") &&
+            equals(field(asset, "browser_download_url"), url) && cJSON_IsNumber(size) &&
+            size->valueint == size->valuedouble && size->valueint > 0 &&
+            update_size(size->valueint, capacity)) return true;
+    }
+    return false;
+}
+
+bool feed_release(const char *json, size_t length, const char *running,
+                  size_t capacity, char version[32])
+{
+    if (!json || !length || length > RELEASE_BYTES || memchr(json, 0, length)) return false;
+    // Bound nesting before cJSON recurses. GitHub includes author and uploader
+    // objects, so the complete document needs a larger budget than a feed item.
+    span_t in = {json, json + length, 0}, part;
+    if (!value(&in, &part)) return false;
+    whitespace(&in);
+    if (in.p != in.end) return false;
+    cJSON *release = decode_bounded(part, RELEASE_BYTES, 256);
+    if (!release) return false;
+    const char *tag = string(release, "tag_name");
+    const cJSON *assets = field(release, "assets");
+    uint32_t parts[3];
+    bool ok = cJSON_IsFalse(field(release, "draft")) && cJSON_IsFalse(field(release, "prerelease")) &&
+              tag && *tag == 'v' && update_version(tag + 1, parts) && cJSON_IsArray(assets) &&
+              release_asset(assets, tag + 1, capacity);
+    // Only the validated numeric version reaches the UI. Never follow URLs
+    // returned by the API or download firmware from this background check.
+    if (ok) strcpy(version, update_newer(tag + 1, running) ? tag + 1 : "");
+    cJSON_Delete(release);
+    return ok;
 }
 
 static void read_post(const cJSON *item, post_t *post)

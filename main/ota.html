@@ -24,13 +24,14 @@ progress{display:block;width:100%;accent-color:var(--accent);margin-top:15px;hei
 #status.error{color:#ffb4a1}
 aside{padding-top:16px;border-top:1px solid #354044;font-size:14px;color:var(--muted)}
 a{display:inline-block;margin-top:16px;color:var(--accent);text-underline-offset:3px}
+#download{display:block;width:fit-content;margin-top:4px}
 </style>
 </head>
 <body>
 <main>
 <header>CODEX DESK</header>
 <h1 id="title"></h1>
-<p id="installed"></p>
+<p><span id="installed"></span><a id="download" target="_blank" rel="noopener noreferrer" hidden></a></p>
 <label id="drop">
 <svg aria-hidden="true" width="23" height="26" viewBox="0 0 19 21" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"><path d="M2 2H11L17 8V19H2ZM11 2V8H17M5 12H14M5 15H11"/></svg>
 <span><strong id="name" dir="auto"></strong><small id="detail"></small></span>
@@ -45,8 +46,23 @@ a{display:inline-block;margin-top:16px;color:var(--accent);text-underline-offset
 </main>
 <script>
 'use strict';
-const {token,version,ap}=document.querySelector('meta[name=desk]').dataset;
+const {token,version,ap,latest}=document.querySelector('meta[name=desk]').dataset;
 const setup=ap==='1', by=id=>document.getElementById(id);
+function validVersion(value){
+  return /^\d+\.\d+\.\d+$/.test(value) && value.length<32 &&
+    value.split('.').every(part=>Number(part)<=0xffffffff && String(Number(part))===part);
+}
+function isNewer(next){
+  const current=version.split('.').map(Number), candidate=next.split('.').map(Number);
+  const difference=candidate.findIndex((part,i)=>part!==current[i]);
+  return difference>=0 && candidate[difference]>current[difference];
+}
+const download=by('download');
+const available=!setup && validVersion(latest) && isNewer(latest);
+if(available){
+  download.textContent='Download v'+latest+' (OTA .bin)';
+  download.href='https://github.com/ldtnz/codex-desk/releases/download/v'+latest+'/Codex-Desk-'+latest+'-OTA.bin';
+}
 const input=by('file'), drop=by('drop'), start=by('start'), bar=by('progress'), statusText=by('status');
 const pick='Choose a .bin file';
 const action='Update firmware';
@@ -69,6 +85,7 @@ function lock(active){
   locked=active;
   input.disabled=active;
   start.disabled=active||!chosen;
+  download.hidden=!available||active;
   by('back').hidden=!setup||active;
 }
 function message(text,error=false){
@@ -102,10 +119,8 @@ async function select(files){
     const field=offset=>String.fromCharCode(...new Uint8Array(header.buffer,offset,32)).split('\0')[0];
     const next=field(48);
     if(header.getUint8(0)!==0xe9||header.getUint16(12,true)!==13||header.getUint32(32,true)!==0xabcd5432||
-       field(80)!=='codex-desk'||!/^\d+\.\d+\.\d+$/.test(next))throw invalid;
-    const current=version.split('.').map(Number), candidate=next.split('.').map(Number);
-    const difference=candidate.findIndex((part,i)=>part!==current[i]);
-    if(difference<0||candidate[difference]<current[difference])throw newer;
+       field(80)!=='codex-desk'||!validVersion(next))throw invalid;
+    if(!isNewer(next))throw newer;
     by('name').textContent=file.name;
     by('detail').textContent='New version · '+next+' · '+Math.ceil(file.size/1024)+' KiB';
     drop.className='selected';

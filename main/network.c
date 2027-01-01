@@ -5,11 +5,13 @@
 #include <strings.h>
 #include <string.h>
 #include <time.h>
+#include "esp_app_desc.h"
 #include "esp_crt_bundle.h"
 #include "esp_event.h"
 #include "esp_http_client.h"
 #include "esp_lvgl_port.h"
 #include "esp_netif_sntp.h"
+#include "esp_ota_ops.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
@@ -17,13 +19,15 @@
 #include "freertos/task.h"
 #include "ui.h"
 #include "desk_ota.h"
+#include "poll_policy.h"
 #include "wifi_selection.h"
 
 #define CONNECTED BIT0
 #define DISCONNECTED BIT1
 #define STARTED BIT2
 #define JOIN_MS 15000
-#define POLL_SECONDS 65
+#define RELEASE_SECONDS (6 * 3600)
+#define RELEASE_RETRY_SECONDS 3600
 #define FORECAST_BYTES 32768
 #define TIMELINE_BYTES 16384
 
@@ -171,6 +175,47 @@ static bool __attribute__((noinline)) parse_response(bool history, const detail_
     return feed_parse(body, n, &next) && watch_forecast(&watch, next, now);
 }
 
+// One TLS connection at a time. Always free it before parsing the response.
+static int read_json(const char *url, char *body, int limit, bool prefix,
+                     int64_t *retry, bool *unreachable)
+{
+    char agent[96];
+    snprintf(agent, sizeof agent, "CodexDesk/%s (+https://github.com/ldtnz/codex-desk)",
+             esp_app_get_description()->version);
+    headers_t headers = {0};
+    const esp_http_client_config_t options = {
+        .url = url, .user_agent = agent,
+        .crt_bundle_attach = esp_crt_bundle_attach,
+        .disable_auto_redirect = true, .timeout_ms = 10000,
+        .event_handler = on_header, .user_data = &headers, .buffer_size = 2048,
+    };
+    esp_http_client_handle_t client = esp_http_client_init(&options);
+    if (!client) return 0;
+    esp_http_client_set_header(client, "Accept", "application/json");
+    esp_http_client_set_header(client, "Accept-Encoding", "identity");
+    esp_http_client_set_header(client, "Connection", "close");
+    int n = 0;
+    bool complete = false;
+    if (esp_http_client_open(client, 0) == ESP_OK && esp_http_client_fetch_headers(client) >= 0) {
+        const int status = esp_http_client_get_status_code(client);
+        if (status != 200 && headers.retry > 0) *retry = headers.retry;
+        else if (status == 429 || status == 503) *retry = 180;
+        if (status == 200 && headers.json) {
+            const int64_t deadline = esp_timer_get_time() + 15000000;
+            while (n < limit && !desk_update_busy() && esp_timer_get_time() < deadline) {
+                int count = esp_http_client_read(client, body + n, limit - n > 2048 ? 2048 : limit - n);
+                if (count <= 0) break;
+                n += count;
+            }
+            complete = esp_http_client_is_complete_data_received(client) || (prefix && n == limit);
+            if (!complete && n < limit && unreachable && !desk_update_busy()) *unreachable = true;
+        }
+    } else if (unreachable) *unreachable = true;
+    esp_http_client_cleanup(client);
+    body[n] = 0;
+    return complete && (!headers.expires || time(NULL) < headers.expires) ? n : 0;
+}
+
 // These two lists include large amounts of history. Stop after the newest
 // complete records. A post lookup supplies display text only, never status.
 static bool fetch(bool history, const detail_t *post, int64_t *retry, bool *unreachable)
@@ -179,51 +224,39 @@ static bool fetch(bool history, const detail_t *post, int64_t *retry, bool *unre
     const int limit = prefix ? TIMELINE_BYTES : FORECAST_BYTES;
     char *body = malloc(limit + 1);
     if (!body) return false;
-    headers_t headers = {0};
-    const esp_http_client_config_t options = {
-        .url = post ? "https://codex-reset.com/api/feed" :
-               history ? "https://codex-reset.com/api/timeline" : "https://codex-reset.com/api/forecast",
-        .user_agent = "CodexDesk/1.3.1 (+https://github.com/ldtnz/codex-desk)",
-        .crt_bundle_attach = esp_crt_bundle_attach,
-        .disable_auto_redirect = true, .timeout_ms = 10000,
-        .event_handler = on_header, .user_data = &headers, .buffer_size = 2048,
-    };
-    esp_http_client_handle_t client = esp_http_client_init(&options);
-    if (!client) { free(body); return false; }
-    esp_http_client_set_header(client, "Accept", "application/json");
-    esp_http_client_set_header(client, "Accept-Encoding", "identity");
-    esp_http_client_set_header(client, "Connection", "close");
-    int n = 0;
-    bool complete = false;
-    if (esp_http_client_open(client, 0) == ESP_OK && esp_http_client_fetch_headers(client) >= 0) {
-        const int status = esp_http_client_get_status_code(client);
-        if (status == 429 || status == 503)
-            *retry = headers.retry > POLL_SECONDS ? headers.retry : 180;
-        if (status == 200 && headers.json) {
-            const int64_t deadline = esp_timer_get_time() + 15000000;
-            while (n < limit && esp_timer_get_time() < deadline) {
-                int count = esp_http_client_read(client, body + n, limit - n > 2048 ? 2048 : limit - n);
-                if (count <= 0) break;
-                n += count;
-            }
-            complete = esp_http_client_is_complete_data_received(client) || (prefix && n == limit);
-        }
-    } else *unreachable = true;
-    esp_http_client_cleanup(client);
-    body[n] = 0;
-    int64_t now = time(NULL);
-    bool ok = n && complete && (!headers.expires || now < headers.expires) &&
-              parse_response(history, post, body, n, now);
+    const char *url = post ? "https://codex-reset.com/api/feed" :
+                      history ? "https://codex-reset.com/api/timeline" : "https://codex-reset.com/api/forecast";
+    int n = read_json(url, body, limit, prefix, retry, unreachable);
+    bool ok = n && parse_response(history, post, body, n, time(NULL));
     free(body);
     return ok;
+}
+
+static int64_t check_release(void)
+{
+    const esp_partition_t *slot = esp_ota_get_next_update_partition(NULL);
+    if (!slot) return RELEASE_RETRY_SECONDS;
+    char *body = malloc(RELEASE_BYTES + 1);
+    if (!body) return RELEASE_RETRY_SECONDS;
+    int64_t retry = 0;
+    int n = read_json("https://api.github.com/repos/ldtnz/codex-desk/releases/latest",
+                      body, RELEASE_BYTES, false, &retry, NULL);
+    char version[32];
+    bool ok = n && feed_release(body, n, esp_app_get_description()->version, slot->size, version);
+    free(body);
+    if (ok && lvgl_port_lock(0)) {
+        ui_release(version);
+        lvgl_port_unlock();
+        return RELEASE_SECONDS;
+    }
+    return retry > RELEASE_RETRY_SECONDS ? retry : RELEASE_RETRY_SECONDS;
 }
 
 static void read_feeds(void *unused)
 {
     bool history = false;
     bool clock_started = false;
-    int64_t due = 0;
-    int failures = 0;
+    int64_t due = 0, release_due = 0;
     int64_t tried[2] = {0}; // High-water mark for each reset kind, even on a miss.
     bool forecast_ok = false, post_slot = false;
     link_t last = LINK_SYNC;
@@ -244,7 +277,7 @@ static void read_feeds(void *unused)
                 vTaskDelay(pdMS_TO_TICKS(5000));
                 continue;
             }
-            clock_waits = transport_errors = 0;
+            clock_waits = 0;
             if (clock_started && time(NULL) < 1735689600) esp_netif_sntp_start();
             display(last);
         }
@@ -257,9 +290,9 @@ static void read_feeds(void *unused)
         if (time(NULL) < 1735689600) {
             display(LINK_TIME);
             esp_netif_sntp_sync_wait(pdMS_TO_TICKS(5000));
-            if (!desk_update_busy() && time(NULL) < 1735689600 && ++clock_waits >= 6 && saved->count > 1 &&
-                (xEventGroupGetBits(events) & CONNECTED)) {
-                offline |= 1u << active;
+            if (!desk_update_busy() && !desk_update_challenge() && time(NULL) < 1735689600 &&
+                ++clock_waits >= 6 && (xEventGroupGetBits(events) & CONNECTED)) {
+                if (saved->count > 1) offline |= 1u << active;
                 leave_network();
                 active = WIFI_AUTO;
             }
@@ -280,27 +313,31 @@ static void read_feeds(void *unused)
             bool unreachable = false;
             bool ok = fetch(history, lookup ? &d : NULL, &retry, &unreachable);
             post_slot = !lookup && history && ok && forecast_ok;
+            poll_action_t action = {.seconds = retry > POLL_SECONDS ? retry : POLL_SECONDS};
             if (!lookup) {
+                action = poll_after(&transport_errors, unreachable, retry);
                 if (!history) forecast_ok = ok;
-                if (ok) failures = 0;
-                else if (failures < 4) failures++;
                 last = ok ? LINK_UP : retry ? LINK_LIMIT : LINK_RETRY;
-                history = !history;
+                // Retry an isolated drop once. On reconnect, get the forecast
+                // first so we can restore the main view without another poll.
+                if (action.reconnect) history = false;
+                else if (transport_errors != 1) history = !history;
             }
-            int64_t delay = failures > 1 ? POLL_SECONDS << (failures - 1) : POLL_SECONDS;
-            if (retry > delay) delay = retry;
-            due = esp_timer_get_time() + delay * 1000000LL;
+            due = esp_timer_get_time() + action.seconds * 1000000LL;
             if (ok || !lookup) display(last);
-            // Reuse normal HTTPS attempts as a connectivity signal. HTTP
-            // errors and throttling are not reasons to abandon a network.
             if (ok) offline = 0;
-            if (!unreachable) transport_errors = 0;
-            else if (!desk_update_busy() && !lookup && ++transport_errors >= 2 && saved->count > 1 &&
-                     (xEventGroupGetBits(events) & CONNECTED)) {
-                offline |= 1u << active;
+            if (action.reconnect && !desk_update_busy() && !desk_update_challenge() &&
+                (xEventGroupGetBits(events) & CONNECTED)) {
+                if (saved->count > 1) offline |= 1u << active;
                 leave_network();
                 active = WIFI_AUTO;
             }
+        } else if (esp_timer_get_time() >= release_due &&
+                   due - esp_timer_get_time() > 30000000LL && !desk_update_challenge()) {
+            // Only check in the idle gap after a reset poll. A GitHub failure
+            // never changes feed status, Wi-Fi selection or the next poll.
+            int64_t delay = check_release();
+            release_due = esp_timer_get_time() + delay * 1000000LL;
         }
         vTaskDelay(pdMS_TO_TICKS(500));
     }

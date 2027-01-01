@@ -11,11 +11,12 @@ bool motion_is_locked(void);
 
 static lv_indev_drv_t pointer;
 static bool down;
+static lv_point_t finger = {80, 80}; // Inside the QR code during setup.
 
 static void read_touch(lv_indev_drv_t *drv, lv_indev_data_t *data)
 {
     (void)drv;
-    data->point = (lv_point_t){80, 80}; // Inside the QR code during setup.
+    data->point = finger;
     data->state = down ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
 }
 
@@ -31,6 +32,18 @@ static void tap(void)
     touch(true);
     sim_advance(100);
     touch(false);
+}
+
+static void swipe(int start, int end)
+{
+    finger = (lv_point_t){start,80};
+    touch(true);
+    sim_advance(60);
+    finger.x = end;
+    touch(true);
+    sim_advance(60);
+    touch(false);
+    finger.x = 80;
 }
 
 static void burst(unsigned count)
@@ -49,12 +62,58 @@ static void double_tap(void)
     sim_advance(420);
 }
 
+static void schedule(void)
+{
+    // Test the local clock after both CET and CEST offsets take effect.
+    for (int month=0; month<=6; month+=6) {
+        struct tm date = {.tm_year = 127, .tm_mon = month, .tm_mday = 5, .tm_isdst = -1};
+        time_t midnight = mktime(&date);
+        sim_set_time(midnight-10);
+        watch_t w = {.forecast.updated = midnight-10};
+        ui_update(&w, LINK_UP);
+        double_tap();
+        assert(ui_details_visible());
+        swipe(240,120);
+        assert(sim_brightness == 40);
+        sim_set_time(midnight-1);
+        sim_advance(1100);
+        assert(sim_brightness == 2);
+        w.forecast.signal_at = midnight;
+        w.forecast.updated = midnight;
+        ui_update(&w, LINK_UP);
+        assert(!ui_details_visible() && sim_brightness == 2);
+        w.timeline = (timeline_t){.updated = midnight, .announced = midnight, .observed = midnight};
+        ui_update(&w, LINK_UP);
+        sim_advance(3400);
+        assert(sim_brightness == 2);
+
+        time_t morning = midnight + 8*3600;
+        sim_set_time(morning-90);
+        w.forecast.updated = w.timeline.updated = morning-90;
+        ui_update(&w, LINK_UP);
+        double_tap();
+        swipe(20,120);
+        assert(ui_details_visible() && sim_brightness == 52);
+        sim_set_time(morning-1);
+        sim_advance(100);
+        assert(sim_brightness == 52);
+        ui_ota_confirm(true);
+        sim_advance(1100);
+        assert(sim_brightness == 100);
+        ui_ota_confirm(false);
+        double_tap();
+        assert(!ui_details_visible());
+    }
+}
+
 void scenarios(void)
 {
     // Synthetic events and setup values keep screenshots independent of real accounts.
     time_t now = 1798554315;
-    sim_set_time(now);
+    sim_set_time(0);
     ui_init();
+    assert(sim_brightness == 2);
+    sim_set_time(now);
     lv_indev_drv_init(&pointer);
     pointer.type = LV_INDEV_TYPE_POINTER;
     pointer.read_cb = read_touch;
@@ -67,7 +126,11 @@ void scenarios(void)
     const uint32_t first_logo = sim_rows_crc(0,125);
     sim_advance(440);
     assert(sim_rows_crc(0,125) != first_logo);
-    assert(sim_brightness == 65);
+    const uint32_t wifi_footer = sim_rows_crc(154,171);
+    sim_advance(8400);
+    assert(sim_rows_crc(154,171) == wifi_footer);
+    sim_set_time(now);
+    assert(sim_brightness == 100);
     w.forecast = (forecast_t){ .p24 = 11, .p48 = 20, .updated = now, .last_reset = now - 85000 };
     w.timeline = (timeline_t){ .updated = now, .announced = now - 85000, .observed = now - 85000 };
     ui_update(&w, LINK_UP);
@@ -75,9 +138,40 @@ void scenarios(void)
     screenshot("wifi-connected");
     sim_advance(350);
     screenshot("quiet");
+    const uint32_t header = sim_rows_crc(0,55);
+    const uint32_t listening = sim_rows_crc(55,171);
+    ui_update(&w, LINK_RETRY);
+    assert(sim_rows_crc(55,171) == listening);
+    ui_update(&w, LINK_LIMIT);
+    assert(sim_rows_crc(55,171) == listening);
+    sim_set_time(now+361);
+    sim_advance(100);
+    assert(sim_rows_crc(55,171) != listening);
+    screenshot("expired");
+    sim_set_time(now);
+    ui_update(&w, LINK_UP);
+    assert(sim_rows_crc(55,171) == listening);
+    ui_release("1.3.3");
+    assert(!strcmp(ui_latest(),"1.3.3") && sim_rows_crc(0,55) != header);
+    screenshot("update");
+    double_tap();
+    assert(ui_details_visible());
+    screenshot("update-details");
+    const uint32_t post = sim_rows_crc(118,171);
+    const uint32_t update = sim_rows_crc(85,117);
+    ui_release("1234567890.1234567890.123456789");
+    assert(sim_rows_crc(118,171) == post);
+    ui_release("");
+    assert(!*ui_latest() && sim_rows_crc(85,117) != update && sim_rows_crc(118,171) == post);
+    double_tap();
+    assert(!ui_details_visible() && sim_rows_crc(0,55) == header);
+    swipe(240,80);
+    tap();
+    sim_advance(420);
+    assert(!ui_details_visible() && sim_brightness == 100);
     burst(3);
     sim_advance(450);
-    assert(!ui_details_visible() && sim_brightness == 65);
+    assert(!ui_details_visible() && sim_brightness == 100);
     tap();
     assert(!ui_details_visible());
     sim_advance(420);
@@ -87,12 +181,42 @@ void scenarios(void)
     double_tap();
     assert(ui_details_visible());
     screenshot("quiet-details");
+    // A quick swipe must not count as one of the taps. Vertical movement
+    // and a long pause mid-swipe must not trigger the rotation lock.
+    swipe(220,100);
+    tap();
+    sim_advance(420);
+    assert(ui_details_visible() && sim_brightness == 40);
+    assert(sim_rows_crc(118,171) == post);
+    screenshot("swipe");
+    touch(true);
+    finger.y = 140;
+    touch(true);
+    finger.x = 220;
+    touch(true);
+    touch(false);
+    assert(sim_brightness == 40);
+    finger.y = 80;
+    touch(true);
+    finger.x = 20;
+    touch(true);
+    assert(sim_brightness == 2);
+    sim_advance(3100);
+    assert(sim_motion_saves == 0 && sim_brightness == 2);
+    finger.x = 36;
+    touch(true);
+    assert(sim_brightness == 10);
+    finger.x = 300;
+    touch(true);
+    assert(sim_brightness == 100);
+    touch(false);
+    finger.x = 80;
     burst(4);
     sim_advance(500);
     assert(ui_details_visible() && sim_brightness == 20);
     burst(4);
     sim_advance(1650);
-    assert(ui_details_visible() && sim_brightness == 65);
+    assert(ui_details_visible() && sim_brightness == 100);
     double_tap();
     assert(!ui_details_visible());
     // History loaded after a restart should not replay a long-past reset.
@@ -123,14 +247,17 @@ void scenarios(void)
     screenshot("expected");
     const uint32_t timer = sim_rows_crc(55, 126);
     const uint32_t scheduled_time = sim_rows_crc(128, 171);
+    ui_update(&w, LINK_RETRY);
+    assert(sim_rows_crc(55,126) == timer);
     sim_advance(1100);
     screenshot("ticking");
     assert(sim_rows_crc(55, 126) != timer);
     assert(sim_rows_crc(128, 171) == scheduled_time);
+    ui_update(&w, LINK_UP);
     assert(sim_brightness == 100);
     burst(4);
     sim_advance(140);
-    assert(sim_brightness > 20 && sim_brightness < 65);
+    assert(sim_brightness > 20 && sim_brightness < 100);
     sim_advance(420);
     screenshot("brightness");
     assert(sim_brightness == 20 && sim_rows_crc(128,171) != scheduled_time);
@@ -200,7 +327,7 @@ void scenarios(void)
     assert(sim_rows_crc(0,171) == observed);
     burst(4);
     sim_advance(1600);
-    assert(!ui_details_visible() && sim_brightness == 65);
+    assert(!ui_details_visible() && sim_brightness == 100);
     double_tap();
     assert(ui_details_visible());
     screenshot("details");
@@ -220,20 +347,21 @@ void scenarios(void)
     assert(!ui_details_visible());
     assert(!sim_motion_saves);
     touch(true);
-    sim_advance(4999);
+    sim_advance(2999);
     touch(false);
     assert(!sim_motion_saves);
     touch(true);
-    sim_advance(4500);
+    sim_advance(2500);
     lv_indev_wait_release(input); // Force LV_EVENT_PRESS_LOST.
     touch(false);
     sim_advance(700);
     assert(!sim_motion_saves);
 
+    const uint32_t before_lock = sim_rows_crc(0,55);
     touch(true);
-    sim_advance(2500);
+    sim_advance(1500);
     screenshot("lock-progress");
-    sim_advance(2499);
+    sim_advance(1499);
     assert(!sim_motion_saves);
     sim_advance(1);
     touch(true);
@@ -244,6 +372,11 @@ void scenarios(void)
     sim_advance(2000);
     assert(motion_is_locked() && sim_motion_saves == 1);
     screenshot("locked");
+    assert(sim_rows_crc(0,55) == before_lock);
+    ui_release("1.3.3");
+    screenshot("locked-update");
+    assert(sim_rows_crc(0,55) != before_lock);
+    ui_release("");
     sim_motion_fail = true;
     touch(true);
     sim_advance(5500);
@@ -252,7 +385,8 @@ void scenarios(void)
     assert(motion_is_locked() && sim_motion_saves == 2);
     screenshot("lock-failed");
     sim_advance(2000);
-    ui_update(&w, LINK_RETRY);
+    schedule();
+    ui_update(&(watch_t){0}, LINK_RETRY);
     screenshot("error");
     ui_show_setup("Desk-DEMO", "example-only");
     screenshot("setup");
@@ -269,9 +403,9 @@ void scenarios(void)
     ui_ota(OTA_SCREEN_IDLE,0);
     assert(portal == sim_rows_crc(0,171));
     touch(true);
-    sim_advance(2500);
+    sim_advance(1500);
     screenshot("setup-progress");
-    sim_advance(2500);
+    sim_advance(1500);
     touch(false);
     assert(!motion_is_locked() && sim_motion_saves == 3);
     screenshot("setup-unlocked");

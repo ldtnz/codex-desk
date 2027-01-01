@@ -142,6 +142,45 @@ static void posts(void)
     assert(strlen(post.text) == 383 && !strcmp(post.text+380,"..."));
 }
 
+static void releases(void)
+{
+    const char body[] =
+        "{\"tag_name\":\"v1.10.0\",\"prerelease\":false,\"draft\":false,"
+        "\"assets\":[{\"name\":\"Codex-Desk-1.10.0-USB.hex\"},"
+        "{\"name\":\"Codex-Desk-1.10.0-OTA.bin\",\"state\":\"uploaded\",\"size\":1642496,"
+        "\"browser_download_url\":\"https://github.com/ldtnz/codex-desk/releases/download/"
+        "v1.10.0/Codex-Desk-1.10.0-OTA.bin\"}],\"body\":\"Release notes\"}\n";
+    const size_t n = strlen(body), capacity = 0x270000;
+    char version[32] = "last";
+    for (size_t i = 0; i < n-1; i++)
+        assert(!feed_release(body, i, "1.9.4", capacity, version));
+    assert(!feed_release(body, RELEASE_BYTES+1, "1.9.4", capacity, version));
+    assert(!feed_release(body, n, "1.9.4", 0x100000, version));
+    assert(!strcmp(version, "last"));
+
+    const char *invalid[][2] = {
+        {"\"prerelease\":false", "\"prerelease\":true "},
+        {"\"draft\":false", "\"draft\":true "},
+        {"v1.10.0", "v1.01.0"}, {"v1.10.0", "v1.10.x"},
+        {"v1.10.0", "v1.10.1"}, {"v1.10.0", "V1.10.0"},
+        {"uploaded", "starting"}, {"1642496", "1642497"},
+        {"OTA.bin", "OTA.hex"}, {"github.com", "sample.com"},
+        {"Release notes", "foo\\u0000test"}
+    };
+    for (size_t i=0; i < sizeof invalid / sizeof *invalid; i++) {
+        char bad[sizeof body];
+        memcpy(bad, body, sizeof body);
+        char *pos = strstr(bad, invalid[i][0]);
+        assert(pos && strlen(invalid[i][0]) == strlen(invalid[i][1]));
+        memcpy(pos, invalid[i][1], strlen(invalid[i][1]));
+        assert(!feed_release(bad, n, "1.9.4", capacity, version));
+        assert(!strcmp(version, "last"));
+    }
+    assert(feed_release(body, n, "1.9.4", capacity, version) && !strcmp(version, "1.10.0"));
+    assert(feed_release(body, n, "1.10.0", capacity, version) && !*version);
+    assert(feed_release(body, n, "2.0.0", capacity, version) && !*version);
+}
+
 // Optional local captures, in forecast / timeline / post feed order. Never fetch during tests.
 static void samples(const char *forecast, const char *timeline, const char *tweets)
 {
@@ -183,6 +222,7 @@ int main(int argc, char **argv)
     forecasts();
     events();
     posts();
+    releases();
     if (argc >= 3) samples(argv[1], argv[2], argc >= 4 ? argv[3] : NULL);
     puts("feed OK");
     return 0;

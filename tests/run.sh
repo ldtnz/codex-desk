@@ -6,6 +6,7 @@ mkdir -p .work
 opts=(-I main -Wall -Wextra -Werror -pedantic -std=c11 -fsanitize=address,undefined -fno-omit-frame-pointer -no-pie)
 cc "${opts[@]}" -I "$json" tests/feed_test.c main/feed.c "$json/cJSON.c" -lm -o .work/feed_test
 cc "${opts[@]}" tests/watch_test.c main/watch.c -o .work/watch_test
+cc "${opts[@]}" tests/poll_policy_test.c -o .work/poll_policy_test
 cc "${opts[@]}" tests/orientation_test.c -o .work/orientation_test
 cc "${opts[@]}" -DSETTINGS_VALIDATION_ONLY tests/portal_form_test.c main/settings.c -o .work/form_test
 cc "${opts[@]}" -I tests/stubs tests/settings_test.c main/settings.c -o .work/settings_test
@@ -14,6 +15,7 @@ cc "${opts[@]}" tests/portal_dns_test.c -o .work/dns_test
 TZ=Europe/Rome .work/feed_test "$@"
 TZ=UTC .work/feed_test
 .work/watch_test
+.work/poll_policy_test
 .work/orientation_test
 .work/form_test
 .work/dns_test
