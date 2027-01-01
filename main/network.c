@@ -241,14 +241,10 @@ static int64_t check_release(void)
     int64_t retry = 0;
     int n = read_json("https://api.github.com/repos/ldtnz/codex-desk/releases/latest",
                       body, RELEASE_BYTES, false, &retry, NULL);
-    char version[32];
-    bool ok = n && feed_release(body, n, esp_app_get_description()->version, slot->size, version);
+    release_t release;
+    bool ok = n && feed_release(body, n, esp_app_get_description()->version, slot->size, &release);
     free(body);
-    if (ok && lvgl_port_lock(0)) {
-        ui_release(version);
-        lvgl_port_unlock();
-        return RELEASE_SECONDS;
-    }
+    if (ok) return desk_update_offer(&release) ? RELEASE_SECONDS : POLL_SECONDS;
     return retry > RELEASE_RETRY_SECONDS ? retry : RELEASE_RETRY_SECONDS;
 }
 
@@ -265,6 +261,7 @@ static void read_feeds(void *unused)
     xEventGroupWaitBits(events, STARTED, pdFALSE, pdTRUE, portMAX_DELAY);
     for (;;) {
         if (desk_update_busy()) {
+            desk_update_process();
             vTaskDelay(pdMS_TO_TICKS(250));
             continue;
         }

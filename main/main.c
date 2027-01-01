@@ -6,6 +6,7 @@
 #include "esp_lvgl_port.h"
 #include "esp_netif.h"
 #include "esp_system.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "nvs_flash.h"
@@ -26,28 +27,41 @@ static void button(void *unused)
         .pin_bit_mask = BIT64(BOOT), .mode = GPIO_MODE_INPUT, .pull_up_en = GPIO_PULLUP_ENABLE
     };
     ESP_ERROR_CHECK(gpio_config(&input));
-    unsigned held = 0, challenge = 0;
+    // If BOOT was already down at reset, require a release before any action.
+    boot_key_t key = {.mode = KEY_SPENT};
+    unsigned challenge = 0;
     for (;;) {
-        vTaskDelay(pdMS_TO_TICKS(30));
-        if (desk_update_busy()) {
-            if (held >= 24 && lvgl_port_lock(0)) { ui_boot(false); lvgl_port_unlock(); }
-            held = challenge = 0;
-            continue;
-        }
-        if (gpio_get_level(BOOT)) {
-            if (held && held < 24) desk_update_confirm(challenge);
-            if (held >= 24 && lvgl_port_lock(0)) { ui_boot(false); lvgl_port_unlock(); }
-            held = 0;
-        } else if (++held == 1) {
+        vTaskDelay(pdMS_TO_TICKS(20));
+        bool down = !gpio_get_level(BOOT);
+        int64_t now = esp_timer_get_time() / 1000;
+        if (down && key.mode == KEY_UP) {
             challenge = desk_update_challenge();
-        } else if (held == 24) {
-            if (lvgl_port_lock(0)) { ui_boot(true); lvgl_port_unlock(); }
-        } else if (held == 100) {
-            // GPIO9 is a strapping pin. Ask for a restart only after release.
-            while (!gpio_get_level(BOOT)) vTaskDelay(pdMS_TO_TICKS(50));
-            if (desk_update_busy()) continue;
+            key = (boot_key_t){.mode = desk_update_press(), .start_ms = now};
+        }
+        key_action_t action = boot_sample(&key, down, now);
+        switch (action) {
+        case KEY_HINT_INSTALL:
+        case KEY_HINT_WIFI:
+            if (lvgl_port_lock(0)) {
+                ui_boot(action == KEY_HINT_INSTALL ? BOOT_SCREEN_HOLD : BOOT_SCREEN_WIFI);
+                lvgl_port_unlock();
+            }
+            break;
+        case KEY_START_INSTALL:
+            desk_update_install();
+            break;
+        case KEY_DISMISS:
+            desk_update_dismiss();
+            break;
+        case KEY_CONFIRM:
+            desk_update_confirm(challenge);
+            break;
+        case KEY_START_WIFI:
             settings_request_portal();
             esp_restart();
+            break;
+        case KEY_NONE:
+            break;
         }
     }
 }

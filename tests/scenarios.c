@@ -1,4 +1,5 @@
 #include "screen/sim.h"
+#include "boot_button.h"
 #include "ui.h"
 #include "lvgl.h"
 #include <assert.h>
@@ -60,6 +61,46 @@ static void double_tap(void)
 {
     burst(2);
     sim_advance(420);
+}
+
+static void boot_update(void)
+{
+    const uint32_t idle = sim_rows_crc(0,171);
+    ui_boot(BOOT_SCREEN_HOLD);
+    const uint32_t hold = sim_rows_crc(0,130);
+    const uint32_t bar = sim_rows_crc(141,146);
+    sim_advance(500);
+    assert(sim_rows_crc(0,130) == hold && sim_rows_crc(141,146) != bar);
+    screenshot("boot-update");
+    ui_boot(BOOT_SCREEN_IDLE);
+    assert(sim_rows_crc(0,171) == idle);
+
+    ui_boot(BOOT_SCREEN_HOLD);
+    sim_advance(BOOT_UPDATE_MS - BOOT_UPDATE_HINT_MS);
+    ui_ota(OTA_SCREEN_DOWNLOAD,0);
+    const uint32_t download = sim_rows_crc(0,55);
+    const uint32_t empty = sim_rows_crc(56,171);
+    sim_advance(1700);
+    assert(sim_rows_crc(0,55) == download && sim_rows_crc(56,171) == empty);
+    ui_ota(OTA_SCREEN_DOWNLOAD,63);
+    assert(sim_rows_crc(0,55) == download && sim_rows_crc(56,171) != empty);
+    screenshot("ota-download");
+    ui_ota(OTA_SCREEN_RECEIVE,63);
+    assert(sim_rows_crc(0,55) != download);
+    ui_ota(OTA_SCREEN_IDLE,0);
+    assert(sim_rows_crc(0,171) == idle);
+
+    ui_release("1234567890.1234567890.123456789");
+    ui_boot(BOOT_SCREEN_HOLD);
+    assert(sim_rows_crc(0,130) != hold);
+    ui_ota(OTA_SCREEN_DOWNLOAD,100);
+    assert(sim_rows_crc(0,55) != download);
+    ui_ota(OTA_SCREEN_IDLE,0);
+    ui_release("");
+    ui_boot(BOOT_SCREEN_WIFI);
+    assert(sim_rows_crc(0,130) != hold);
+    screenshot("boot-wifi");
+    ui_boot(BOOT_SCREEN_IDLE);
 }
 
 static void schedule(void)
@@ -151,8 +192,10 @@ void scenarios(void)
     sim_set_time(now);
     ui_update(&w, LINK_UP);
     assert(sim_rows_crc(55,171) == listening);
-    ui_release("1.3.3");
-    assert(!strcmp(ui_latest(),"1.3.3") && sim_rows_crc(0,55) != header);
+    ui_release("1.3.4");
+    boot_update();
+    ui_release("1.3.4");
+    assert(!strcmp(ui_latest(),"1.3.4") && sim_rows_crc(0,55) != header);
     screenshot("update");
     double_tap();
     assert(ui_details_visible());

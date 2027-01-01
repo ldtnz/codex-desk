@@ -23,5 +23,11 @@ TZ=UTC .work/feed_test
 .work/wifi_selection_test
 cc "${opts[@]}" tests/update_policy_test.c -o .work/update_policy_test
 .work/update_policy_test
+cc "${opts[@]}" tests/boot_button_test.c -o .work/boot_button_test
+.work/boot_button_test
+cc "${opts[@]}" -I tests/github tests/github_download_test.c main/github_download.c -o .work/github_download_test
+.work/github_download_test
+cc "${opts[@]}" -I tests/ota tests/ota_stream_test.c main/ota_stream.c -o .work/ota_stream_test
+.work/ota_stream_test
 node tests/ota_page_test.mjs
 python -B tests/release_test.py

@@ -5,8 +5,9 @@
 #include <stdlib.h>
 #include <strings.h>
 #include "esp_app_desc.h"
-#include "esp_app_format.h"
-#include "esp_image_format.h"
+#include "github_download.h"
+#include "ota_stream.h"
+#include "driver/gpio.h"
 #include "esp_lvgl_port.h"
 #include "esp_netif.h"
 #include "esp_ota_ops.h"
@@ -25,23 +26,66 @@
 
 #define US_PER_SEC 1000000LL
 #define HOST_NAME "codex-desk"
-#define CHUNK 4096
 #define PROMPT_SECONDS 30
-#define UPLOAD_SECONDS 150
 
 extern const char update_html[] asm("_binary_ota_html_start");
 
-// One HTTP server task owns the session. Only button and polling state cross tasks.
+// The web server owns its tickets. The button, the server and the network
+// task share one exclusive update session, including the confirmation phase.
 static bool access_point;
 static char token[33];
 static update_ticket_t ticket;
 static int64_t next_prompt;
-static atomic_bool busy;
+enum { FREE, BUTTON, WEB_PROMPT, QUEUED, WRITING };
+static atomic_int owner;
+static release_t offered;
 static atomic_uint challenge;
 static unsigned sequence;
 #define ACCEPTED UINT32_MAX
 
-bool desk_update_busy(void) { return atomic_load(&busy); }
+static bool claim(int mode)
+{
+    int idle = FREE;
+    return atomic_compare_exchange_strong(&owner, &idle, mode);
+}
+
+bool desk_update_busy(void)
+{
+    int state = atomic_load(&owner);
+    return state == QUEUED || state == WRITING;
+}
+
+bool desk_update_offer(const release_t *release)
+{
+    if (!lvgl_port_lock(0)) return false;
+    bool accepted = atomic_load(&owner) == FREE;
+    if (accepted) {
+        offered = *release;
+        ui_release(offered.version);
+    }
+    lvgl_port_unlock();
+    return accepted;
+}
+
+key_mode_t desk_update_press(void)
+{
+    if (!lvgl_port_lock(0)) return KEY_SPENT;
+    key_mode_t mode = KEY_SPENT;
+    if (claim(BUTTON)) mode = offered.size ? KEY_INSTALL : KEY_WIFI;
+    else if (atomic_load(&owner) == WEB_PROMPT) mode = KEY_APPROVE;
+    lvgl_port_unlock();
+    return mode;
+}
+
+void desk_update_dismiss(void)
+{
+    if (lvgl_port_lock(0)) {
+        ui_boot(BOOT_SCREEN_IDLE);
+        lvgl_port_unlock();
+    }
+    atomic_store(&owner, FREE);
+}
+
 unsigned desk_update_challenge(void) { return atomic_load(&challenge); }
 
 void desk_update_confirm(unsigned press)
@@ -153,7 +197,7 @@ static esp_err_t authorize(httpd_req_t *req)
     uint32_t peer = peer_id(req);
     if (!peer || !valid_request(req) || req->content_len) return fail(req, "403 Forbidden");
     int64_t now = esp_timer_get_time();
-    if (now < next_prompt || now < ticket.expiry) return fail(req, "409 Conflict");
+    if (now < next_prompt || now < ticket.expiry || !claim(WEB_PROMPT)) return fail(req, "409 Conflict");
     if (!access_point) {
         prompt(true);
         if (++sequence == ACCEPTED) sequence = 1;
@@ -165,70 +209,76 @@ static esp_err_t authorize(httpd_req_t *req)
         prompt(false);
         if (!granted) {
             next_prompt = esp_timer_get_time() + 30 * US_PER_SEC;
+            atomic_store(&owner, FREE);
             return fail(req, "408 Request Timeout");
         }
     }
     random_token(ticket.value);
     ticket.peer = peer;
     ticket.expiry = esp_timer_get_time() + 30 * US_PER_SEC;
+    atomic_store(&owner, FREE);
     httpd_resp_set_type(req, "text/plain");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     return httpd_resp_sendstr(req, ticket.value);
 }
 
-static const char *check_prefix(const uint8_t *buf)
+static int web_read(void *context, void *data, size_t length)
 {
-    esp_image_header_t header;
-    esp_app_desc_t desc;
-    memcpy(&header, buf, sizeof header);
-    memcpy(&desc, buf + sizeof header + sizeof(esp_image_segment_header_t), sizeof desc);
-    const esp_app_desc_t *running = esp_app_get_description();
-    if (header.magic != ESP_IMAGE_HEADER_MAGIC || header.chip_id != ESP_CHIP_ID_ESP32C6 ||
-        !header.segment_count || header.segment_count > ESP_IMAGE_MAX_SEGMENTS ||
-        desc.magic_word != ESP_APP_DESC_MAGIC_WORD ||
-        strncmp(desc.project_name, running->project_name, sizeof desc.project_name))
-        return "400 Bad Request";
-    if (!update_newer(desc.version, running->version)) return "409 Conflict";
-    return NULL;
+    return httpd_req_recv(context, data, length);
 }
 
-static const char *receive_image(httpd_req_t *req, const esp_partition_t *slot, uint8_t *buf)
+static int remote_read(void *context, void *data, size_t length)
 {
-    esp_ota_handle_t handle = 0;
-    const int64_t deadline = esp_timer_get_time() + UPLOAD_SECONDS * US_PER_SEC;
-    const char *failure = "500 Internal Server Error";
-    size_t written = 0;
-    int percent = -1;
-    while (written < req->content_len) {
-        size_t used = 0;
-        while (used < CHUNK) {
-            if (esp_timer_get_time() > deadline) { failure = "408 Request Timeout"; goto abort; }
-            int n = httpd_req_recv(req, (char *)buf + used, CHUNK - used);
-            if (n <= 0) { failure = "408 Request Timeout"; goto abort; }
-            used += n;
-        }
-        if (!written) {
-            const char *error = check_prefix(buf);
-            if (error) return error;
-            if (esp_ota_begin(slot, OTA_WITH_SEQUENTIAL_WRITES, &handle) != ESP_OK) return failure;
-        }
-        if (esp_ota_write(handle, buf, CHUNK) != ESP_OK) goto abort;
-        written += CHUNK;
-        int progress = (int)(written * 100 / req->content_len);
-        if (progress != percent) show(OTA_SCREEN_RECEIVE, percent = progress);
+    return github_download_read(context, data, length);
+}
+
+static void remote_close(void *context) { github_download_close(context); }
+static void downloading(int percent) { show(OTA_SCREEN_DOWNLOAD, percent); }
+static void receiving(int percent) { show(OTA_SCREEN_RECEIVE, percent); }
+static void verifying(void) { show(OTA_SCREEN_VERIFY, 100); }
+
+static void update_failed(void)
+{
+    show(OTA_SCREEN_ERROR, 0);
+    vTaskDelay(pdMS_TO_TICKS(2200));
+    show(OTA_SCREEN_IDLE, 0);
+    atomic_store(&owner, FREE);
+}
+
+void desk_update_install(void)
+{
+    // Commit the physical action immediately. The feed task takes over as
+    // soon as its current request finishes, without a second TLS connection.
+    downloading(0);
+    atomic_store(&owner, QUEUED);
+}
+
+void desk_update_process(void)
+{
+    int queued = QUEUED;
+    if (!atomic_compare_exchange_strong(&owner, &queued, WRITING)) return;
+    const esp_partition_t *slot = esp_ota_get_next_update_partition(NULL);
+    if (!slot || slot == esp_ota_get_running_partition() ||
+        !update_size(offered.size, slot->size) ||
+        !update_newer(offered.version, esp_app_get_description()->version)) {
+        update_failed();
+        return;
     }
-    show(OTA_SCREEN_VERIFY, 100);
-    // IDF validates the complete app against the key in the running, signed image.
-    if (esp_ota_end(handle) != ESP_OK) return "422 Unprocessable Content";
-    esp_image_metadata_t meta = {0};
-    esp_partition_pos_t pos = {.offset = slot->address, .size = slot->size};
-    if (esp_image_get_metadata(&pos, &meta) != ESP_OK ||
-        ((meta.image_len + 4095u) & ~4095u) + 4096u != written) return "422 Unprocessable Content";
-    if (esp_ota_set_boot_partition(slot) != ESP_OK) return failure;
-    return NULL;
-abort:
-    if (handle) esp_ota_abort(handle);
-    return failure;
+    github_download_t *download = github_download_open(offered.version, offered.size);
+    const ota_stream_t stream = {
+        .context = download, .read = remote_read, .close = remote_close,
+        .version = offered.version, .size = offered.size,
+        .progress = downloading, .verify = verifying,
+    };
+    if (!download || ota_install(&stream, slot)) {
+        update_failed();
+        return;
+    }
+    show(OTA_SCREEN_REBOOT, 100);
+    vTaskDelay(pdMS_TO_TICKS(1400));
+    // GPIO9 is a strapping pin. Only the reboot waits if BOOT is still down.
+    while (!gpio_get_level(GPIO_NUM_9)) vTaskDelay(pdMS_TO_TICKS(50));
+    esp_restart();
 }
 
 static esp_err_t upload(httpd_req_t *req)
@@ -242,18 +292,16 @@ static esp_err_t upload(httpd_req_t *req)
     if (!slot || slot == esp_ota_get_running_partition() || !update_size(req->content_len, slot->size) ||
         httpd_req_get_hdr_value_str(req, "Content-Type", mime, sizeof mime) != ESP_OK ||
         strcasecmp(mime, "application/octet-stream")) return fail(req, "400 Bad Request");
-    uint8_t *buf = malloc(CHUNK);
-    if (!buf) return fail(req, "500 Internal Server Error");
-    atomic_store(&busy, true);
-    show(OTA_SCREEN_RECEIVE, 0);
-    const char *error = receive_image(req, slot, buf);
-    free(buf);
+    if (!claim(WRITING)) return fail(req, "409 Conflict");
+    const ota_stream_t stream = {
+        .context = req, .read = web_read, .size = req->content_len,
+        .progress = receiving, .verify = verifying,
+    };
+    receiving(0);
+    const char *error = ota_install(&stream, slot);
     if (error) {
-        show(OTA_SCREEN_ERROR, 0);
         fail(req, error);
-        vTaskDelay(pdMS_TO_TICKS(2200));
-        show(OTA_SCREEN_IDLE, 0);
-        atomic_store(&busy, false);
+        update_failed();
         return ESP_FAIL;
     }
     show(OTA_SCREEN_REBOOT, 100);

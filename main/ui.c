@@ -1,4 +1,5 @@
 #include "ui.h"
+#include "boot_button.h"
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
@@ -34,7 +35,7 @@ static const struct {
     const char *pending, *unverified, *confirmed, *sample, *available, *incoming;
     const char *signal, *announcement, *last, *seen, *summary, *missing, *none;
     const char *boot, *scan, *lock, *unlock, *locked, *unlocked, *save_failed;
-    const char *update, *verify, *restart, *failed, *confirm, *approve;
+    const char *update, *verify, *restart, *failed, *confirm, *approve, *hold, *download;
 } copy = {
     .search = "Joining Wi-Fi", .clock = "Setting the time", .sync = "Checking for resets",
     .error = "No data", .expired = "Stale data", .retry = "Retrying automatically",
@@ -48,13 +49,15 @@ static const struct {
     .boot = "Wi-Fi setup", .scan = "Scan QR code", .lock = "Lock rotation",
     .unlock = "Unlock rotation", .locked = "Rotation locked", .unlocked = "Auto rotation",
     .save_failed = "Save failed", .update = "Firmware update", .verify = "Checking signature",
-    .restart = "Restarting", .failed = "Update failed", .confirm = "Update?", .approve = "Press BOOT to confirm"
+    .restart = "Restarting", .failed = "Update failed", .confirm = "Update?", .approve = "Press BOOT to confirm",
+    .hold = "Hold to update", .download = "Downloading"
 };
 static watch_t current;
 static link_t link_state;
 static view_t view;
-static bool details, setup, holding;
-static uint32_t opened;
+static bool details, setup;
+static boot_screen_t holding;
+static uint32_t opened, boot_started;
 static int64_t notified[2];
 static char latest[32];
 static time_t clock_now;
@@ -224,6 +227,36 @@ static void line_segment(lv_draw_ctx_t *ctx, int x, int y, int end_x, int end_y,
 
 static bool updating(void) { return ota.confirm || ota.state != OTA_SCREEN_IDLE; }
 
+static void release_header(lv_draw_ctx_t *ctx, const char *action)
+{
+    char label[56];
+    snprintf(label,sizeof label,"%s %s",action,latest);
+    if (width(S18,label,0) <= 236) {
+        right(ctx,40,WHITE,label);
+    } else {
+        // Even a 31-character version fits beside the logo on a line of its own.
+        right(ctx,31,WHITE,action);
+        type(ctx,300-width(MONO,latest,0),49,MONO,WHITE,0,latest);
+    }
+}
+
+static void progress(lv_draw_ctx_t *ctx, int percent, uint32_t track)
+{
+    rect(ctx,20,141,280,6,3,track);
+    if (percent) rect(ctx,20,141,(percent * 28 + 5) / 10,6,3,WHITE);
+}
+
+static void draw_update_hold(lv_draw_ctx_t *ctx)
+{
+    rect(ctx,0,0,320,172,0,DARK);
+    logo(ctx,20,17,false,WHITE);
+    release_header(ctx,"Firmware");
+    const lv_font_t *font = width(&desk_title,copy.hold,-1) <= 286 ? &desk_title : &desk_compact;
+    type(ctx,18,116,font,WHITE,-1,copy.hold);
+    uint32_t elapsed = lv_tick_elaps(boot_started);
+    progress(ctx,LV_MIN(elapsed,BOOT_UPDATE_MS)*100/BOOT_UPDATE_MS,LINE);
+}
+
 static void draw_ota(lv_draw_ctx_t *ctx)
 {
     bool failure = ota.state == OTA_SCREEN_ERROR;
@@ -237,14 +270,14 @@ static void draw_ota(lv_draw_ctx_t *ctx)
             type(ctx,18,119,&desk_title,ink,-1,copy.confirm);
             type(ctx,20,149,S18,ink,0,copy.approve);
         }
-    } else if (ota.state == OTA_SCREEN_RECEIVE) {
+    } else if (ota.state == OTA_SCREEN_RECEIVE || ota.state == OTA_SCREEN_DOWNLOAD) {
         logo(ctx,20,17,false,ink);
-        right(ctx,40,ink,copy.update);
+        if (ota.state == OTA_SCREEN_DOWNLOAD) release_header(ctx,copy.download);
+        else right(ctx,40,ink,copy.update);
         char label[12];
         snprintf(label,sizeof label,"%d%%",ota.percent);
         type(ctx,18,116,&desk_hero,ink,-1,label);
-        rect(ctx,20,141,280,6,3,0x7976f9);
-        if (ota.percent) rect(ctx,20,141,(ota.percent * 28 + 5) / 10,6,3,WHITE);
+        progress(ctx,ota.percent,0x7976f9);
     } else {
         draw_cloud(ctx,160,68,64);
         centered(ctx,141,S18,WHITE,ota.state == OTA_SCREEN_VERIFY ? copy.verify : copy.restart);
@@ -359,7 +392,7 @@ static void draw_level(lv_draw_ctx_t *ctx)
 // Replace the caption, leaving the title or the pairing QR visible.
 static void draw_feedback(lv_event_t *event)
 {
-    if (updating()) return;
+    if (updating() || holding) return;
     lv_draw_ctx_t *ctx = lv_event_get_draw_ctx(event);
     if (!feedback_active()) {
         if (backlight.showing) draw_level(ctx);
@@ -629,6 +662,7 @@ static void draw(lv_event_t *event)
         logo(ctx,170,5,true,WHITE);
         return;
     }
+    if (holding == BOOT_SCREEN_HOLD) { draw_update_hold(ctx); return; }
     if (effect.kind == CELEBRATING) { draw_reset(ctx); return; }
     uint32_t bg = paper(), ink = foreground(bg);
     rect(ctx,0,0,320,172,0,bg);
@@ -687,6 +721,10 @@ static void refresh(lv_timer_t *timer)
     if (!setup) schedule_level(now);
     refresh_level();
     if (updating()) return;
+    if (holding == BOOT_SCREEN_HOLD) {
+        const lv_area_t bar = {20,141,299,146};
+        lv_obj_invalidate_area(screen,&bar);
+    }
     refresh_feedback();
     if (setup) {
         if (!press.down) finish_taps();
@@ -844,11 +882,15 @@ void ui_release(const char *version)
 
 const char *ui_latest(void) { return latest; }
 
-void ui_boot(bool held)
+void ui_boot(boot_screen_t state)
 {
-    holding = held;
+    if (state == holding) return;
+    holding = state;
+    if (holding == BOOT_SCREEN_HOLD) boot_started = lv_tick_get() - BOOT_UPDATE_HINT_MS;
     press.taps = 0;
-    if (held && press.down) press.ignored = true;
+    if (holding && press.down) press.ignored = true;
+    press.result = NULL;
+    backlight.showing = false;
     details = false;
     refresh(NULL);
 }
@@ -875,6 +917,7 @@ static void ota_change(bool previous)
             }
         }
         if (active) {
+            holding = BOOT_SCREEN_IDLE;
             ota.started = lv_tick_get();
             if (press.down) press.ignored = true;
             press.taps = 0;

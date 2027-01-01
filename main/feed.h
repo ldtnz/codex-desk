@@ -40,5 +40,10 @@ bool feed_post(const char *prefix, size_t length, int64_t at, const char *id, po
 
 // Empty version means current. Leave the last known result unchanged on error.
 #define RELEASE_BYTES 16384
+typedef struct {
+    char version[32];
+    size_t size;
+} release_t;
+
 bool feed_release(const char *json, size_t length, const char *running,
-                  size_t capacity, char version[32]);
+                  size_t capacity, release_t *out);

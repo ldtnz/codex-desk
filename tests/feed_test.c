@@ -151,12 +151,12 @@ static void releases(void)
         "\"browser_download_url\":\"https://github.com/ldtnz/codex-desk/releases/download/"
         "v1.10.0/Codex-Desk-1.10.0-OTA.bin\"}],\"body\":\"Release notes\"}\n";
     const size_t n = strlen(body), capacity = 0x270000;
-    char version[32] = "last";
+    release_t next = {.version = "last", .size = 8192};
     for (size_t i = 0; i < n-1; i++)
-        assert(!feed_release(body, i, "1.9.4", capacity, version));
-    assert(!feed_release(body, RELEASE_BYTES+1, "1.9.4", capacity, version));
-    assert(!feed_release(body, n, "1.9.4", 0x100000, version));
-    assert(!strcmp(version, "last"));
+        assert(!feed_release(body, i, "1.9.4", capacity, &next));
+    assert(!feed_release(body, RELEASE_BYTES+1, "1.9.4", capacity, &next));
+    assert(!feed_release(body, n, "1.9.4", 0x100000, &next));
+    assert(!strcmp(next.version, "last") && next.size == 8192);
 
     const char *invalid[][2] = {
         {"\"prerelease\":false", "\"prerelease\":true "},
@@ -173,12 +173,12 @@ static void releases(void)
         char *pos = strstr(bad, invalid[i][0]);
         assert(pos && strlen(invalid[i][0]) == strlen(invalid[i][1]));
         memcpy(pos, invalid[i][1], strlen(invalid[i][1]));
-        assert(!feed_release(bad, n, "1.9.4", capacity, version));
-        assert(!strcmp(version, "last"));
+        assert(!feed_release(bad, n, "1.9.4", capacity, &next));
+        assert(!strcmp(next.version, "last") && next.size == 8192);
     }
-    assert(feed_release(body, n, "1.9.4", capacity, version) && !strcmp(version, "1.10.0"));
-    assert(feed_release(body, n, "1.10.0", capacity, version) && !*version);
-    assert(feed_release(body, n, "2.0.0", capacity, version) && !*version);
+    assert(feed_release(body, n, "1.9.4", capacity, &next) && !strcmp(next.version, "1.10.0") && next.size == 1642496);
+    assert(feed_release(body, n, "1.10.0", capacity, &next) && !*next.version && !next.size);
+    assert(feed_release(body, n, "2.0.0", capacity, &next) && !*next.version && !next.size);
 }
 
 // Optional local captures, in forecast / timeline / post feed order. Never fetch during tests.

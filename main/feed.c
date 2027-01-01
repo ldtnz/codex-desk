@@ -196,7 +196,7 @@ static const char *string(const cJSON *item, const char *name)
     return cJSON_GetStringValue(field(item, name));
 }
 
-static bool release_asset(const cJSON *assets, const char *version, size_t capacity)
+static size_t release_asset(const cJSON *assets, const char *version, size_t capacity)
 {
     char name[64], url[160];
     snprintf(name, sizeof name, "Codex-Desk-%s-OTA.bin", version);
@@ -208,13 +208,13 @@ static bool release_asset(const cJSON *assets, const char *version, size_t capac
         if (equals(field(asset, "name"), name) && equals(field(asset, "state"), "uploaded") &&
             equals(field(asset, "browser_download_url"), url) && cJSON_IsNumber(size) &&
             size->valueint == size->valuedouble && size->valueint > 0 &&
-            update_size(size->valueint, capacity)) return true;
+            update_size(size->valueint, capacity)) return size->valueint;
     }
-    return false;
+    return 0;
 }
 
 bool feed_release(const char *json, size_t length, const char *running,
-                  size_t capacity, char version[32])
+                  size_t capacity, release_t *out)
 {
     if (!json || !length || length > RELEASE_BYTES || memchr(json, 0, length)) return false;
     // Bound nesting before cJSON recurses. GitHub includes author and uploader
@@ -228,14 +228,20 @@ bool feed_release(const char *json, size_t length, const char *running,
     const char *tag = string(release, "tag_name");
     const cJSON *assets = field(release, "assets");
     uint32_t parts[3];
-    bool ok = cJSON_IsFalse(field(release, "draft")) && cJSON_IsFalse(field(release, "prerelease")) &&
-              tag && *tag == 'v' && update_version(tag + 1, parts) && cJSON_IsArray(assets) &&
-              release_asset(assets, tag + 1, capacity);
-    // Only the validated numeric version reaches the UI. Never follow URLs
-    // returned by the API or download firmware from this background check.
-    if (ok) strcpy(version, update_newer(tag + 1, running) ? tag + 1 : "");
+    size_t bytes = 0;
+    if (cJSON_IsFalse(field(release, "draft")) && cJSON_IsFalse(field(release, "prerelease")) &&
+        tag && *tag == 'v' && update_version(tag + 1, parts) && cJSON_IsArray(assets))
+        bytes = release_asset(assets, tag + 1, capacity);
+    // Pin the exact version and length, never a URL supplied by metadata.
+    if (bytes) {
+        *out = (release_t){0};
+        if (update_newer(tag + 1, running)) {
+            strcpy(out->version, tag + 1);
+            out->size = bytes;
+        }
+    }
     cJSON_Delete(release);
-    return ok;
+    return bytes != 0;
 }
 
 static void read_post(const cJSON *item, post_t *post)
